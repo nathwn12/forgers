@@ -1,0 +1,1 @@
+{"mode":"sequential","dry_run":false,"diff":false,"ops":[{"op":"replace","path":"smoke/b1.txt","old":"baz","new":"qux","count":"2"}]}

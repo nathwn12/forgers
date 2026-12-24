@@ -1,0 +1,9 @@
+{
+  "name": "hello",
+  "nested": {
+    "count": 42,
+    "ratio": 1.5
+  },
+  "flag": true,
+  "nothing": null
+}

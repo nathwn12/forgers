@@ -1,0 +1,5 @@
+Package {
+    name: "editblood"
+    version: "0.1.0"
+    entry: "editblood.main"
+}

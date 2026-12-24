@@ -1,0 +1,122 @@
+# edit-gauntlet SPEC (frozen, all contenders build exactly this)
+
+One tool, four implementations: Python (edit.py), Go (editgo.exe), Rust
+(editrs.exe), Blood (editblood.exe). Same commands, same semantics, same
+guards. Rust is the default read/write wrapper in ~/.config/muse/_tools/
+(Blood measured slower than Rust/Go on spawn, cold, batch, and serve timings
+in the four-way gauntlet; see README Benchmarks).
+
+## Global rules (all contenders)
+- Output is always UTF-8 WITHOUT BOM. Reading strips a BOM if present.
+- Preserve per-file newline style (CRLF if the file uses CRLF, else LF; new files LF).
+- Writes are atomic: temp file in the same directory + rename over target.
+  No temp leftovers on success or failure.
+- Backup: before overwriting an existing file, copy it to <file>.pre-edit.bak
+  unless the op sets backup:false.
+- JSON targets are parse-checked in memory before any write.
+- Count guard: --count accepts N (exact), >=N, or any. Default exact 1.
+- Hash guard: --hash=<prefix> refuses when the file sha256 does not start with it.
+- Any guard failure: exit nonzero, target byte-identical, error names the op index.
+- Binary guard: read/grep skip or refuse files containing NUL in the first 8KB
+  (read refuses with an error; grep skips silently).
+
+## Commands
+1. replace FILE OLD NEW [--count=SPEC] [--hash=PREFIX] [--dry-run] [--no-backup] [--no-fsync]
+2. set FILE KEY VALUE [--type=auto|str|int|bool|float] [--hash=PREFIX] [--no-backup]
+   KEY is a dotted path; missing objects are created. auto: true/false->bool,
+   integer->int, float->float, null->null, else string.
+2b. toml-set FILE KEY VALUE [--type=...] / env-set FILE KEY VALUE [--type=...]
+   Existing file required. Surgical value-span replace when the key exists
+   (spacing, comments, and for env the `export ` prefix preserved); missing
+   TOML keys are created in their section (new section appended at EOF),
+   missing env keys append at EOF. TOML null and [[array]] targets refuse
+   rc2; env values containing newlines refuse rc2 (v4, below).
+2c. delete FILE [--no-backup] [--hash=PREFIX] / rename FROM TO [--hash=PREFIX]
+   delete moves the original to FILE.pre-edit.bak unless --no-backup.
+   rename creates parent dirs and refuses rc2 onto an existing target.
+3. batch --ops FILE-or-dash
+   Stdin (or file) JSON payload:
+   {"mode":"sequential"|"parallel","dry_run":bool,"ops":[
+     {"op":"replace","path":P,"old":S,"new":S,"count":"1","hash":null,"backup":bool,"sync":bool},
+     {"op":"json-set","path":P,"key":"a.b","value":V,"type":"auto"},
+     {"op":"write","path":P,"text":S},
+     {"op":"append","path":P,"text":S},
+     {"op":"toml-set","path":P,"key":"a.b","value":V,"type":"auto"},
+     {"op":"env-set","path":P,"key":"KEY","value":S},
+     {"op":"delete","path":P},
+     {"op":"rename","path":P,"to":P2}]}
+   Validate EVERY op in memory first (per file, ops applied in order;
+   replace/json-set/write/append semantics as above). If any op fails, write
+   NOTHING and exit nonzero naming the failing op index. Otherwise write each
+   touched file atomically (parallel: concurrently across files).
+   Stdout: a unified diff per changed file (--- path / +++ path / @@ hunks),
+   also in dry_run (dry_run writes nothing).
+4. read FILE [--head=N | --tail=N | --lines=A-B]   (1-based inclusive)
+5. grep PATTERN FILE... [-i] [--max=N]             (path:line:text; exit 1 if no matches)
+6. hash FILE...                                     (<sha256>  <path> per line)
+7. check FILE...  (per file: bytes, bom=<bool>, nl=CRLF|LF, json=ok|INVALID|-, sha256=<12>)
+   Exit 1 if any file has a BOM or invalid JSON.
+8. serve: JSONL on stdin/stdout. One request JSON per line:
+   {"id":N,"op":"ping|echo|replace|json-set|write|append|read|grep|hash|check|run", ...fields,
+    "async":true|false}
+   Fields mirror the CLI ops (file/path, old, new, count, text, key, value, type,
+   pattern, files, head/tail/lines, argv[] or cmd, timeout, input).
+   run: argv array preferred; cmd string via PowerShell on Windows. stdin is
+   DEVNULL unless "input" is given (never inherit serve stdin).
+   Response per request: {"id":N,"ok":true,"out":"...","ms":X} or
+   {"id":N,"ok":false,"error":"...","ms":X}. async:true runs in a pool and may
+   answer out of order (id correlates). ping -> out "pong".
+
+## Notes per language
+- Python: single file edit.py, stdlib only, run as `python edit.py ...`.
+- Go: single main package, stdlib only, `go build -o editgo.exe .`
+  Go binary: go.exe from a Go 1.27+ install (prepend its bin directory to PATH).
+- Rust: cargo, deps serde + serde_json only,
+  `cargo build --release --target x86_64-pc-windows-gnu` (MSVC linker absent;
+  GNU target + mingw gcc/ld present). Binary name editrs.
+
+## Smoke each builder must run before reporting
+- replace on a scratch file (count guard pass + fail leaves file unchanged)
+- batch via stdin: 2 ops across 2 files, diff output shown, then a bad-count
+  payload proving nothing was written
+- serve: ping -> pong
+Report: build command + output, smoke outputs verbatim, exact binary/script path.
+
+## Encoding and token extension (v2, all contenders)
+
+- Sniff order: UTF-16LE/BE BOM, then UTF-8 BOM, then strict UTF-8, then Latin-1 (only when UTF-8 decode fails and no NUL in the first 8KB; NUL means binary). UTF-16 round-trips with its BOM preserved; UTF-8 is written without BOM; Latin-1 is byte-preserving with a strict encode error for characters above U+00FF.
+- Binary guard: NUL in the first 8KB (non-UTF-16) or U+0000 in decoded UTF-16 text. read and mutating ops refuse; grep skips.
+- check: bom=true for any BOM; json=- for Latin-1 and binary tiers; never decode-errors.
+- Line elision (read/grep output only): lines over 200 chars emit the first 200 plus a ...[+N chars] marker; opt out with --full (CLI) or full:true (serve). Disk bytes never change.
+- Grep cap: default 200 matches (CLI note on stderr, serve suffix in out); --max=0 unlimited.
+- Serve read stub: identical re-read in one session returns UNCHANGED sha256:<12> bytes:<n> lines:<m>; full:true bypasses.
+- strip-bom: any BOM becomes UTF-8 without BOM.
+
+## Git compatibility (v3, shipped)
+
+- Batch diffs are `git apply`-clean for LF files (verified with `git apply --check` in temp repos); diff content lines over 200 chars elide to the first 200 plus a ...[+N chars] marker - opt out with payload full:true or CLI batch --full for a fully applyable diff. CRLF/no-newline diff shape shipped in v4 below.
+- json-set is surgical when the key path exists: only the value span is replaced, preserving formatting, spacing, key order, and trailing-newline absence (lockfile-friendly). Missing paths keep the structured-rewrite fallback.
+- Writes through symlinks land on the resolved target (temp + rename in the target directory, backup beside the target); dangling symlinks error cleanly and stay untouched.
+- Known limits at v3 (all shipped in v4 below): CRLF-file diffs and no-trailing-newline diffs not yet `git apply`-clean in all builds, JSONC/TOML/.env had no structured set op yet (text ops worked), and there were no delete/rename ops yet.
+
+## Round-4 parity (v4, shipped)
+
+Verified lead-side per wrapper: headline probe (CRLF/no-NL apply byte-exact, JSONC/TOML/env set, delete/rename, hardlink, regex) + 4-wrapper diff matrix + gauntlet A1-A9 36/36.
+
+- CRLF diffs: terminators follow the file newline (Python/Rust/Go all-CRLF; Blood keeps LF headers with CR retained on CRLF content lines, git's own shape). `git apply --check` rc0 in `core.autocrlf=false` repos and applied bytes stay CRLF-exact. LF diffs unchanged (no CR bytes).
+- No-trailing-newline diffs: `\ No newline at end of file` after the `-`/`+` lines for a last-line change, after the final context line for an earlier-line change, and for trailing-NL-only changes; all apply rc0 with exact result bytes. A final unterminated content line in a CRLF patch takes an LF separator before the marker (git-native; all-CRLF there fails apply).
+- Modify diff headers are bare `--- path` / `+++ path` (apply cleanly by default and with `-p0`). Delete/rename diffs use `--- a/<path>` / `+++ b/<path>` (with `/dev/null` on the absent side) so plain `git apply` works; `-p0` is intentionally not supported for those two kinds.
+- JSONC: json-set on an existing key is surgical via a comment-masked span replace (`//` and `/* */` comments, trailing commas, and spacing byte-identical outside the value span). Creation in a JSONC file errors rc2 (comments would be lost), file untouched. Strict JSON behavior unchanged (surgical existing key, structured creation fallback).
+- toml-set / env-set (CLI, batch, serve): value-span replace preserves alignment spacing, trailing comments, and the `export ` prefix; create-in-section / append-at-EOF for missing keys; TOML null rc2 (no TOML representation), `[[array]]` target rc2, env newline value rc2 - all with the file untouched. Hash guards apply.
+- delete / rename (CLI, batch, serve): delete backs up to `<path>.pre-edit.bak` unless `--no-backup`; rename creates parents, refuses rc2 onto an existing destination (source and destination untouched); wrong-hash delete/rename refuses rc2. Symlink delete removes only the link; symlink rename moves the link. A parallel batch containing delete/rename executes sequentially in op order. `diff:false` suppresses delete/rename diff output like other ops.
+- Hardlink-aware writes: when the resolved target has nlink > 1, writes happen in place (same inode; every linked name sees the new bytes; nlink preserved) instead of temp+rename. Backup still lands beside the target. Applies after symlink resolution.
+- Regex parity: Python is the full-regex oracle (backreferences `\1`-`\9` match; `\k<name>` translated to `(?P=name)` outside character classes). Rust hand engine: backreferences (`\1`, `\k<n>`) refuse clean rc2 `unsupported regex construct: backreference`; lookahead/lookbehind supported with true semantics. Go (RE2) and Blood (RE2 subset): backreferences and lookahead refuse clean rc2 naming the construct. grep on invalid-UTF-16 files skips them (rc1 alone, rc0 when another file matches) in all builds.
+- Blood phase-3.5 perf (shipped build: `blood build editblood.main -o editblood.exe --release --opt 3 --lto thin`): serve round-trip fixed by replacing the 2ms `recv_timeout` polling leader with inline sync handling + blocking channel recv - in-process ping p50 2.54ms -> 0.022ms; lead-measured client ping ~0.05ms (Rust parity), sequential serve replaces ~1.9x faster than pre-fix Blood (gauntlet T5 199.42ms -> 57.30ms), backup no longer re-reads the file from disk. Spawn/cold unchanged (~8.6-9.5ms, runtime-startup bound). Blood write sync path is the durable staged write (temp + fsync + rename); on Windows dir-sync is a no-op and Ordered==Stable, so no double-sync cost.
+- Known limits at v4: Blood spawn remains runtime-bound behind Rust/Go; Blood `run` exit codes wrap at u8 and `--help` exits 2; Blood float rendering may differ in extremes; YAML has no structured set op in any build (text ops work); TOML `[[array]]` key targets unsupported in all builds.
+
+## Phase-5 Blood perf + lead re-race (v5, measured 2026-12-25)
+
+- Phase-5 Blood changes: grep literal fast path, detached `spawn_io` for run-op, single-lstat write path, mkdirs fast-check, single-pass replace, serve ping fast path. Rejected after measurement: lazy PoolTasks, PGO, `--opt z`, `--lto full`, sequential S4.
+- Lead verification (fresh gauntlet A1-A9 9/9 for all four + quiet sequential race, `results/speed-race.json`, errors=0): Rust wins 7/10 — S1 spawn 7.265 vs Blood 8.935, S2 cold-single 6.105 vs 8.436, S3 batch-seq-diff 6.111 vs 8.492, S4 batch-parallel 24.581 vs 33.036, S5 batch-seq-nodiff 6.364 vs 9.107, S7 daemon-hash 4.172 vs 4.573, S10 ping p50 0.059 vs 0.065. Blood wins S9 cold grep outright (10.921 ms; blood-old baseline 148.863, a 13.6x gain; Rust 98.421) and beats Rust on S6 daemon replaces (22.703 vs 23.272; Go wins the category at 21.212) and S8 daemon run-op (165.808 vs 168.534; Python wins at 160.262). Blood vs its own pre-fix baseline: S6 4.58x, S7 16.3x, S8 1.52x, S10 39.3x.
+- The phase-5 builder's sweep claim did not reproduce: its Blood medians mostly matched the lead re-race (S3 8.544 claimed vs 8.492 measured; S9 10.882 vs 10.921; S6 22.901 vs 22.703), but its Rust comparators (spawn 6.614, cold-single 8.401) did not hold under a quiet sequential re-race (7.265 / 6.105). Verdict: no sweep. Rust remains the default engine and Python the fallback; the installed default binary is unchanged.
+- Phase-6 flag probe (lead re-measured 2026-12-25, quiet sequential spawn medians x15, same window): current `--opt 3 --lto thin` 6.843–6.924 ms (1,264,128 B); `--opt z --lto thin` 7.382 ms (971,776 B); `--opt s --lto thin` 7.314 ms (986,112 B); `--opt 3 --lto full` 6.937 ms (1,238,528 B); Rust comparator 4.879 ms. Smaller binaries spawn slower; LTO-full is a tie within noise. No flag variant is adopted — the spawn/cold gap is runtime-startup bound, not codegen bound. Cold-single Blood work itself (cold minus spawn ~1.3 ms) is already at or below Rust's (~1.6 ms); the entire cold gap is startup.

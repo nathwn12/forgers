@@ -1,0 +1,1 @@
+{"mode":"sequential","dry_run":false,"ops":[{"op":"replace","path":"smoke/b1.txt","old":"foo","new":"baz","count":"2"},{"op":"write","path":"smoke/b2.txt","text":"line1\nline2\n"}]}

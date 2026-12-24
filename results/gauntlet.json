@@ -1,0 +1,366 @@
+{
+  "contenders": {
+    "python": {
+      "cmd": [
+        "C:\\Users\\nathan\\AppData\\Local\\Python\\pythoncore-3.15-64\\python.exe",
+        "python\\edit.py"
+      ],
+      "gate_path": "python\\edit.py",
+      "exists": true
+    },
+    "go": {
+      "cmd": [
+        "go\\editgo.exe"
+      ],
+      "gate_path": "go\\editgo.exe",
+      "exists": true
+    },
+    "rust": {
+      "cmd": [
+        "rust\\target\\x86_64-pc-windows-gnu\\release\\editrs.exe"
+      ],
+      "gate_path": "rust\\target\\x86_64-pc-windows-gnu\\release\\editrs.exe",
+      "exists": true
+    },
+    "blood": {
+      "cmd": [
+        "blood\\editblood.exe"
+      ],
+      "gate_path": "blood\\editblood.exe",
+      "exists": true
+    }
+  },
+  "accuracy": {
+    "python": {
+      "A1": {
+        "pass": true,
+        "detail": "rc=2 sha_before=9db07dad3f51e31144ae853a76bba4739609c14ae813ec2cd7080726acc10eb0 sha_after=9db07dad3f51e31144ae853a76bba4739609c14ae813ec2cd7080726acc10eb0 unchanged=True err=edit.py: error: results\\work-python\\a1.txt: count guard failed (expected 1, found 2); file untouched\\n"
+      },
+      "A2": {
+        "pass": true,
+        "detail": "sha=a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447 wrong_prefix=deadbeefdeadbeef wrong_rc=2 unchanged_after_wrong=True right_prefix=a948904f right_rc=0 content_after=b'HELLO world\\n' err1=edit.py: error: results\\work-python\\a2.txt: hash guard failed (expected prefix deadbeefdeadbeef, actual a948904f2f0f); file untouched\\n out1="
+      },
+      "A3": {
+        "pass": true,
+        "detail": "rc=2 sha_before=adc6108125c1695bcc60737d467fdb09cc68b8f11e008ee56803a6162d0b7240 sha_after=adc6108125c1695bcc60737d467fdb09cc68b8f11e008ee56803a6162d0b7240 unchanged=True err=edit.py: error: results\\work-python\\a3.json: invalid JSON (Expecting property name enclosed in double quotes line 1 col 2); file untouched\\n"
+      },
+      "A4": {
+        "pass": true,
+        "detail": "rc=0 first3=b'HEL' no_bom=True text='HELLO world HELLO' out=results\\work-python\\a4.txt: 2 replacement(s) applied\\n err="
+      },
+      "A5": {
+        "pass": true,
+        "detail": "rc=0 bytes_after=b'HELLO one\\r\\nHELLO two\\r\\n' out=results\\work-python\\a5.txt: 2 replacement(s) applied\\n err="
+      },
+      "A6": {
+        "pass": true,
+        "detail": "rc=2 names_op_index_1=True A_sha_before=d63bf47eb7349f90bc50a02c6843ee6a1feef5457718f630ab44a41b77c5a574 A_sha_after=d63bf47eb7349f90bc50a02c6843ee6a1feef5457718f630ab44a41b77c5a574 B_sha_before=7c68d64c303ee0f50637f6cb80706a877b009deaca8e8d9ae50f5951af3c2b18 B_sha_after=7c68d64c303ee0f50637f6cb80706a877b009deaca8e8d9ae50f5951af3c2b18 out= err=edit.py: error: batch op 1 (index 1) failed: results\\work-python\\a6B.txt: count guard failed (expected 5, found 1); nothing written\\n"
+      },
+      "A7": {
+        "pass": true,
+        "detail": "rc=0 has_---_+++_-old_+new=True unchanged=True out=--- results\\work-python\\a7.txt\\n+++ results\\work-python\\a7.txt\\n@@ -1,2 +1,2 @@\\n-oldcontent line\\n+newcontent line\\n keep\\n err="
+      },
+      "A8": {
+        "pass": true,
+        "detail": "ping:PASS rc=0 parsed=[{\"id\": 1, \"ok\": true, \"out\": \"pong\", \"ms\": 0.0}] err=; bad_op:PASS rc=0 parsed=[{\"id\": 9, \"ok\": false, \"error\": \"OpError: unknown op 'bogus'\", \"ms\": 0.0}] err=; async_order_2_1:PASS rc=0 arrival_order=[2, 1] parsed=[{\"id\": 2, \"ok\": true, \"out\": \"pong\", \"ms\": 0.0}, {\"id\": 1, \"ok\": true, \"out\": \"ASYNC_SLOW\\n\", \"ms\": 1226.4}] err=; run_isolation:PASS rc=0 parsed=[{\"id\": 5, \"ok\": true, \"out\": \"0\\n\", \"ms\": 24.8}, {\"id\": 6, \"ok\": true, \"out\": \"pong\", \"ms\": 0.0}] err="
+      },
+      "A9": {
+        "pass": true,
+        "detail": "hash_abc:PASS rc=0 out=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  results\\work-python\\a9abc.txt\\n err=; grep_-i:PASS rc=0 out=results\\work-python\\a9grep.txt:1:Alpha line\\nresults\\work-python\\a9grep.txt:3:ALPHA again\\n err=; read_--lines=2-3:PASS rc=0 out=line2\\nline3\\n err="
+      }
+    },
+    "go": {
+      "A1": {
+        "pass": true,
+        "detail": "rc=2 sha_before=9db07dad3f51e31144ae853a76bba4739609c14ae813ec2cd7080726acc10eb0 sha_after=9db07dad3f51e31144ae853a76bba4739609c14ae813ec2cd7080726acc10eb0 unchanged=True err=edit.py: error: results\\work-go\\a1.txt: count guard failed (expected ('eq', 1), found 2); file untouched\\n"
+      },
+      "A2": {
+        "pass": true,
+        "detail": "sha=a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447 wrong_prefix=deadbeefdeadbeef wrong_rc=2 unchanged_after_wrong=True right_prefix=a948904f right_rc=0 content_after=b'HELLO world\\n' err1=edit.py: error: results\\work-go\\a2.txt: hash guard failed (expected prefix deadbeefdeadbeef, actual a948904f2f0f); file untouched\\n out1="
+      },
+      "A3": {
+        "pass": true,
+        "detail": "rc=2 sha_before=adc6108125c1695bcc60737d467fdb09cc68b8f11e008ee56803a6162d0b7240 sha_after=adc6108125c1695bcc60737d467fdb09cc68b8f11e008ee56803a6162d0b7240 unchanged=True err=edit.py: error: results\\work-go\\a3.json: Expecting property name enclosed in double quotes: line 1 column 2 (char 1); file untouched\\n"
+      },
+      "A4": {
+        "pass": true,
+        "detail": "rc=0 first3=b'HEL' no_bom=True text='HELLO world HELLO' out=results\\work-go\\a4.txt: 2 replacement(s) applied\\n err="
+      },
+      "A5": {
+        "pass": true,
+        "detail": "rc=0 bytes_after=b'HELLO one\\r\\nHELLO two\\r\\n' out=results\\work-go\\a5.txt: 2 replacement(s) applied\\n err="
+      },
+      "A6": {
+        "pass": true,
+        "detail": "rc=2 names_op_index_1=True A_sha_before=d63bf47eb7349f90bc50a02c6843ee6a1feef5457718f630ab44a41b77c5a574 A_sha_after=d63bf47eb7349f90bc50a02c6843ee6a1feef5457718f630ab44a41b77c5a574 B_sha_before=7c68d64c303ee0f50637f6cb80706a877b009deaca8e8d9ae50f5951af3c2b18 B_sha_after=7c68d64c303ee0f50637f6cb80706a877b009deaca8e8d9ae50f5951af3c2b18 out= err=edit.py: error: op1 (replace) failed: expected ('eq', 5), found 1; file untouched\\n"
+      },
+      "A7": {
+        "pass": true,
+        "detail": "rc=0 has_---_+++_-old_+new=True unchanged=True out=--- results\\work-go\\a7.txt\\n+++ results\\work-go\\a7.txt\\n@@ -1,2 +1,2 @@\\n-oldcontent line\\n+newcontent line\\n keep\\n err="
+      },
+      "A8": {
+        "pass": true,
+        "detail": "ping:PASS rc=0 parsed=[{\"id\": 1, \"ok\": true, \"out\": \"pong\", \"ms\": 0.0}] err=; bad_op:PASS rc=0 parsed=[{\"id\": 9, \"ok\": false, \"error\": \"OpError: unknown op 'bogus'\", \"ms\": 0.0}] err=; async_order_2_1:PASS rc=0 arrival_order=[2, 1] parsed=[{\"id\": 2, \"ok\": true, \"out\": \"pong\", \"ms\": 0.0}, {\"id\": 1, \"ok\": true, \"out\": \"ASYNC_SLOW\\r\\n\", \"ms\": 1224.0}] err=; run_isolation:PASS rc=0 parsed=[{\"id\": 5, \"ok\": true, \"out\": \"0\\r\\n\", \"ms\": 23.0}, {\"id\": 6, \"ok\": true, \"out\": \"pong\", \"ms\": 0.0}] err="
+      },
+      "A9": {
+        "pass": true,
+        "detail": "hash_abc:PASS rc=0 out=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  results\\work-go\\a9abc.txt\\n err=; grep_-i:PASS rc=0 out=results\\work-go\\a9grep.txt:1:Alpha line\\nresults\\work-go\\a9grep.txt:3:ALPHA again\\n err=; read_--lines=2-3:PASS rc=0 out=line2\\nline3\\n err="
+      }
+    },
+    "rust": {
+      "A1": {
+        "pass": true,
+        "detail": "rc=2 sha_before=9db07dad3f51e31144ae853a76bba4739609c14ae813ec2cd7080726acc10eb0 sha_after=9db07dad3f51e31144ae853a76bba4739609c14ae813ec2cd7080726acc10eb0 unchanged=True err=editrs: error: results\\work-rust\\a1.txt: count guard failed (expected 1, found 2); file untouched\\n"
+      },
+      "A2": {
+        "pass": true,
+        "detail": "sha=a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447 wrong_prefix=deadbeefdeadbeef wrong_rc=2 unchanged_after_wrong=True right_prefix=a948904f right_rc=0 content_after=b'HELLO world\\n' err1=editrs: error: results\\work-rust\\a2.txt: hash guard failed for results\\work-rust\\a2.txt (expected deadbeefdeadbeef, actual a948904f2f0f); file untouched\\n out1="
+      },
+      "A3": {
+        "pass": true,
+        "detail": "rc=2 sha_before=adc6108125c1695bcc60737d467fdb09cc68b8f11e008ee56803a6162d0b7240 sha_after=adc6108125c1695bcc60737d467fdb09cc68b8f11e008ee56803a6162d0b7240 unchanged=True err=editrs: error: results\\work-rust\\a3.json: key must be a string at line 1 column 2; file untouched\\n"
+      },
+      "A4": {
+        "pass": true,
+        "detail": "rc=0 first3=b'HEL' no_bom=True text='HELLO world HELLO' out=results\\work-rust\\a4.txt: 2 replacement(s) applied\\n err="
+      },
+      "A5": {
+        "pass": true,
+        "detail": "rc=0 bytes_after=b'HELLO one\\r\\nHELLO two\\r\\n' out=results\\work-rust\\a5.txt: 2 replacement(s) applied\\n err="
+      },
+      "A6": {
+        "pass": true,
+        "detail": "rc=2 names_op_index_1=True A_sha_before=d63bf47eb7349f90bc50a02c6843ee6a1feef5457718f630ab44a41b77c5a574 A_sha_after=d63bf47eb7349f90bc50a02c6843ee6a1feef5457718f630ab44a41b77c5a574 B_sha_before=7c68d64c303ee0f50637f6cb80706a877b009deaca8e8d9ae50f5951af3c2b18 B_sha_after=7c68d64c303ee0f50637f6cb80706a877b009deaca8e8d9ae50f5951af3c2b18 out= err=editrs: error: op1 (replace) failed: results\\work-rust\\a6B.txt: count guard failed (expected 5, found 1); nothing written\\n"
+      },
+      "A7": {
+        "pass": true,
+        "detail": "rc=0 has_---_+++_-old_+new=True unchanged=True out=--- results\\work-rust\\a7.txt\\n+++ results\\work-rust\\a7.txt\\n@@ -1,2 +1,2 @@\\n-oldcontent line\\n+newcontent line\\n keep\\n err="
+      },
+      "A8": {
+        "pass": true,
+        "detail": "ping:PASS rc=0 parsed=[{\"id\": 1, \"ok\": true, \"out\": \"pong\", \"ms\": 0.0}] err=; bad_op:PASS rc=0 parsed=[{\"id\": 9, \"ok\": false, \"error\": \"OpError: unknown op 'bogus'\", \"ms\": 0.0}] err=; async_order_2_1:PASS rc=0 arrival_order=[2, 1] parsed=[{\"id\": 2, \"ok\": true, \"out\": \"pong\", \"ms\": 0.0}, {\"id\": 1, \"ok\": true, \"out\": \"ASYNC_SLOW\\r\\n\", \"ms\": 0.0}] err=; run_isolation:PASS rc=0 parsed=[{\"id\": 5, \"ok\": true, \"out\": \"0\\r\\n\", \"ms\": 0.0}, {\"id\": 6, \"ok\": true, \"out\": \"pong\", \"ms\": 0.0}] err="
+      },
+      "A9": {
+        "pass": true,
+        "detail": "hash_abc:PASS rc=0 out=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  results\\work-rust\\a9abc.txt\\n err=; grep_-i:PASS rc=0 out=results\\work-rust\\a9grep.txt:1:Alpha line\\nresults\\work-rust\\a9grep.txt:3:ALPHA again\\n err=; read_--lines=2-3:PASS rc=0 out=line2\\nline3\\n err="
+      }
+    },
+    "blood": {
+      "A1": {
+        "pass": true,
+        "detail": "rc=2 sha_before=9db07dad3f51e31144ae853a76bba4739609c14ae813ec2cd7080726acc10eb0 sha_after=9db07dad3f51e31144ae853a76bba4739609c14ae813ec2cd7080726acc10eb0 unchanged=True err=editblood: error: results\\work-blood\\a1.txt: count guard failed (expected 1, found 2); file untouched\\n"
+      },
+      "A2": {
+        "pass": true,
+        "detail": "sha=a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447 wrong_prefix=deadbeefdeadbeef wrong_rc=2 unchanged_after_wrong=True right_prefix=a948904f right_rc=0 content_after=b'HELLO world\\n' err1=editblood: error: results\\work-blood\\a2.txt: hash guard failed (expected prefix deadbeefdeadbeef, actual a948904f2f0f); file untouched\\n out1="
+      },
+      "A3": {
+        "pass": true,
+        "detail": "rc=2 sha_before=adc6108125c1695bcc60737d467fdb09cc68b8f11e008ee56803a6162d0b7240 sha_after=adc6108125c1695bcc60737d467fdb09cc68b8f11e008ee56803a6162d0b7240 unchanged=True err=editblood: error: results\\work-blood\\a3.json: invalid JSON: expected str, found Token.Other at byte 1; file untouched\\n"
+      },
+      "A4": {
+        "pass": true,
+        "detail": "rc=0 first3=b'HEL' no_bom=True text='HELLO world HELLO' out=results\\work-blood\\a4.txt: 2 replacement(s) applied\\n err="
+      },
+      "A5": {
+        "pass": true,
+        "detail": "rc=0 bytes_after=b'HELLO one\\r\\nHELLO two\\r\\n' out=results\\work-blood\\a5.txt: 2 replacement(s) applied\\n err="
+      },
+      "A6": {
+        "pass": true,
+        "detail": "rc=2 names_op_index_1=True A_sha_before=d63bf47eb7349f90bc50a02c6843ee6a1feef5457718f630ab44a41b77c5a574 A_sha_after=d63bf47eb7349f90bc50a02c6843ee6a1feef5457718f630ab44a41b77c5a574 B_sha_before=7c68d64c303ee0f50637f6cb80706a877b009deaca8e8d9ae50f5951af3c2b18 B_sha_after=7c68d64c303ee0f50637f6cb80706a877b009deaca8e8d9ae50f5951af3c2b18 out= err=editblood: error: batch op 1 (index 1) failed: results\\work-blood\\a6B.txt: count guard failed (expected 5, found 1); nothing written\\n"
+      },
+      "A7": {
+        "pass": true,
+        "detail": "rc=0 has_---_+++_-old_+new=True unchanged=True out=--- results\\work-blood\\a7.txt\\n+++ results\\work-blood\\a7.txt\\n@@ -1,2 +1,2 @@\\n-oldcontent line\\n+newcontent line\\n keep\\n err="
+      },
+      "A8": {
+        "pass": true,
+        "detail": "ping:PASS rc=0 parsed=[{\"id\": 1, \"ok\": true, \"out\": \"pong\", \"ms\": 0}] err=; bad_op:PASS rc=0 parsed=[{\"id\": 9, \"ok\": false, \"error\": \"OpError: unknown op 'bogus'\", \"ms\": 0}] err=; async_order_2_1:PASS rc=0 arrival_order=[2, 1] parsed=[{\"id\": 2, \"ok\": true, \"out\": \"pong\", \"ms\": 0}, {\"id\": 1, \"ok\": true, \"out\": \"ASYNC_SLOW\\r\\n\", \"ms\": 1224}] err=; run_isolation:PASS rc=0 parsed=[{\"id\": 5, \"ok\": true, \"out\": \"0\\r\\n\", \"ms\": 23}, {\"id\": 6, \"ok\": true, \"out\": \"pong\", \"ms\": 0}] err="
+      },
+      "A9": {
+        "pass": true,
+        "detail": "hash_abc:PASS rc=0 out=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  results\\work-blood\\a9abc.txt\\n err=; grep_-i:PASS rc=0 out=results\\work-blood\\a9grep.txt:1:Alpha line\\nresults\\work-blood\\a9grep.txt:3:ALPHA again\\n err=; read_--lines=2-3:PASS rc=0 out=line2\\nline3\\n err="
+      }
+    }
+  },
+  "timings": {
+    "python": {
+      "T1_runs_ms": [
+        52.304,
+        47.356,
+        50.207,
+        48.451,
+        47.506,
+        47.519,
+        47.822,
+        48.302,
+        50.188,
+        47.597,
+        48.231,
+        49.808
+      ],
+      "T1_avg_ms": 48.774,
+      "T2_runs_ms": [
+        69.666,
+        82.699,
+        61.467
+      ],
+      "T2_median_ms": 69.666,
+      "T3_runs_ms": [
+        105.32,
+        102.588,
+        97.594
+      ],
+      "T3_median_ms": 102.588,
+      "T4_runs_ms": [
+        94.829,
+        88.468,
+        88.157
+      ],
+      "T4_median_ms": 88.468,
+      "T5_total_ms": 47.02,
+      "T5_ms_per_op": 0.98,
+      "T5_ops": 48,
+      "T5_ops_ok": 48,
+      "T5_files_ok": true
+    },
+    "go": {
+      "T1_runs_ms": [
+        9.457,
+        8.469,
+        9.981,
+        8.68,
+        8.845,
+        9.8,
+        9.369,
+        9.399,
+        8.819,
+        9.732,
+        9.156,
+        9.566
+      ],
+      "T1_avg_ms": 9.273,
+      "T2_runs_ms": [
+        10.245,
+        10.064,
+        9.595
+      ],
+      "T2_median_ms": 10.064,
+      "T3_runs_ms": [
+        31.92,
+        26.311,
+        26.41
+      ],
+      "T3_median_ms": 26.41,
+      "T4_runs_ms": [
+        35.72,
+        32.584,
+        31.076
+      ],
+      "T4_median_ms": 32.584,
+      "T5_total_ms": 34.982,
+      "T5_ms_per_op": 0.729,
+      "T5_ops": 48,
+      "T5_ops_ok": 48,
+      "T5_files_ok": true
+    },
+    "rust": {
+      "T1_runs_ms": [
+        6.386,
+        6.302,
+        6.811,
+        6.041,
+        6.596,
+        5.887,
+        5.8,
+        7.283,
+        6.885,
+        5.998,
+        6.618,
+        6.582
+      ],
+      "T1_avg_ms": 6.432,
+      "T2_runs_ms": [
+        7.301,
+        7.91,
+        8.512
+      ],
+      "T2_median_ms": 7.91,
+      "T3_runs_ms": [
+        26.613,
+        23.699,
+        23.562
+      ],
+      "T3_median_ms": 23.699,
+      "T4_runs_ms": [
+        34.78,
+        28.014,
+        29.681
+      ],
+      "T4_median_ms": 29.681,
+      "T5_total_ms": 33.127,
+      "T5_ms_per_op": 0.69,
+      "T5_ops": 48,
+      "T5_ops_ok": 48,
+      "T5_files_ok": true
+    },
+    "blood": {
+      "T1_runs_ms": [
+        8.886,
+        8.474,
+        9.487,
+        8.836,
+        8.944,
+        8.438,
+        8.972,
+        8.887,
+        9.356,
+        8.893,
+        9.53,
+        9.166
+      ],
+      "T1_avg_ms": 8.989,
+      "T2_runs_ms": [
+        9.554,
+        9.565,
+        11.483
+      ],
+      "T2_median_ms": 9.565,
+      "T3_runs_ms": [
+        35.537,
+        34.604,
+        33.113
+      ],
+      "T3_median_ms": 34.604,
+      "T4_runs_ms": [
+        39.817,
+        41.323,
+        36.937
+      ],
+      "T4_median_ms": 39.817,
+      "T5_total_ms": 39.619,
+      "T5_ms_per_op": 0.825,
+      "T5_ops": 48,
+      "T5_ops_ok": 48,
+      "T5_files_ok": true
+    }
+  },
+  "timing_notes": {
+    "python": [
+      "T5 warmup id=0 ok=True out='pong'"
+    ],
+    "go": [
+      "T5 warmup id=0 ok=True out='pong'"
+    ],
+    "rust": [
+      "T5 warmup id=0 ok=True out='pong'"
+    ],
+    "blood": [
+      "T5 warmup id=0 ok=True out='pong'"
+    ]
+  },
+  "generated_at": "2026-12-25T02:11:40+0800",
+  "harness": "results\\gauntlet.py",
+  "notes": "T1 cold single replace x12 avg; T2 cold batch-stdin 24 replaces/1 file median of 3; T3 batch parallel 24 files median of 3; T4 batch sequential 24 files median of 3; T5 daemon warm 24 sync replaces + 24 hash (48 ops), spawn serve per contender, warmup ping untimed. Fixtures regenerated before each timed run; contender order rotated per round."
+}

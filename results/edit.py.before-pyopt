@@ -1,0 +1,1092 @@
+#!/usr/bin/env python3
+"""BOM-proof atomic editor (edit-gauntlet SPEC implementation, Python).
+
+Guarantees: UTF-8 output without BOM (reading strips BOM), per-file
+newline preservation, atomic writes (temp file in same directory +
+rename, no temp leftovers), .pre-edit.bak backups unless disabled,
+JSON parse-check before any write, count and hash guards that leave
+the target byte-identical on failure. Batch validates every op in
+memory first (all-or-nothing across files) and prints a unified diff
+per changed file. Serve is JSONL on stdin/stdout (async pool allowed).
+"""
+import argparse
+import difflib
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+
+ENC = "utf-8"
+BOM = b"\xef\xbb\xbf"
+WRITE_OPS = ("replace", "json-set", "write", "append")
+
+
+class OpError(Exception):
+    pass
+
+
+def read_text(path):
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    return raw.decode("utf-8-sig"), raw
+
+
+def dominant_nl(text):
+    return "\r\n" if "\r\n" in text else "\n"
+
+
+def to_file_nl(fragment, nl):
+    f = fragment.replace("\r\n", "\n").replace("\r", "\n")
+    return f.replace("\n", nl) if nl == "\r\n" else f
+
+
+def sha256_hex(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def write_atomic(path, text, backup=True, sync=True):
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    data = text.encode(ENC)
+    assert not data.startswith(BOM), "refusing to emit a BOM"
+    d = os.path.dirname(os.path.abspath(path))
+    os.makedirs(d, exist_ok=True)
+    if backup and os.path.exists(path):
+        with open(path, "rb") as fh:
+            orig = fh.read()
+        with open(path + ".pre-edit.bak", "wb") as fh:
+            fh.write(orig)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".edit-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            if sync:
+                os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def check_json(path, text):
+    if path.lower().endswith(".json"):
+        try:
+            json.loads(text)
+        except json.JSONDecodeError as e:
+            raise OpError(f"{path}: invalid JSON ({e.msg} line {e.lineno} col {e.colno})")
+
+
+def frag_text(path):
+    with open(path, "rb") as fh:
+        return fh.read().decode("utf-8-sig")
+
+
+def fail(msg):
+    print(f"edit.py: error: {msg}", file=sys.stderr)
+    return 2
+
+
+def parse_count(spec):
+    if spec is None:
+        return ("eq", 1)
+    if isinstance(spec, bool):
+        raise OpError(f"invalid count spec {spec!r}")
+    if isinstance(spec, int):
+        return ("eq", spec)
+    s = str(spec).strip()
+    if s.lower() == "any":
+        return ("any", 0)
+    if s.startswith(">="):
+        return ("min", int(s[2:].strip()))
+    return ("eq", int(s))
+
+
+def count_ok(found, spec):
+    kind, n = spec
+    if kind == "any":
+        return True
+    if kind == "min":
+        return found >= n
+    return found == n
+
+
+def apply_replace(text, old, new, count_spec, nl):
+    if old == "":
+        raise OpError("replace: old must not be empty")
+    old = to_file_nl(old, nl)
+    new = to_file_nl(new, nl)
+    found = text.count(old)
+    if not count_ok(found, count_spec):
+        kind, n = count_spec
+        want = "any" if kind == "any" else (f">={n}" if kind == "min" else str(n))
+        raise OpError(f"count guard failed (expected {want}, found {found})")
+    return text.replace(old, new), found
+
+
+_INT_RE = re.compile(r"^[+-]?\d+$")
+_FLOAT_RE = re.compile(r"^[+-]?(\d+\.\d*|\.\d+|\d+)([eE][+-]?\d+)?$")
+
+
+def parse_value(raw, type_name):
+    """SPEC auto: true/false->bool, integer->int, float->float, null->null, else str."""
+    type_name = type_name or "auto"
+    if not isinstance(raw, str):
+        if type_name == "str":
+            if isinstance(raw, bool):
+                return "true" if raw else "false"
+            if raw is None:
+                return "null"
+            return str(raw)
+        if type_name == "int":
+            return int(raw)
+        if type_name == "float":
+            return float(raw)
+        if type_name == "bool":
+            return bool(raw)
+        return raw
+    if type_name == "str":
+        return raw
+    low = raw.lower()
+    if type_name == "bool":
+        if low in ("true", "1"):
+            return True
+        if low in ("false", "0"):
+            return False
+        raise OpError(f"invalid bool value {raw!r}")
+    if type_name == "int":
+        return int(raw)
+    if type_name == "float":
+        return float(raw)
+    # auto
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if low == "null":
+        return None
+    if _INT_RE.match(raw):
+        return int(raw)
+    if _FLOAT_RE.match(raw) and ("." in raw or "e" in low):
+        return float(raw)
+    return raw
+
+
+def apply_json_set(text, key, value, type_name):
+    nl = dominant_nl(text)
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise OpError(f"invalid JSON ({e.msg} line {e.lineno} col {e.colno})")
+    if not isinstance(obj, dict):
+        raise OpError("top level is not a JSON object")
+    keys = str(key).split(".")
+    cur = obj
+    for k in keys[:-1]:
+        if isinstance(cur, dict):
+            nxt = cur.get(k)
+            if not isinstance(nxt, (dict, list)):
+                nxt = {}
+                cur[k] = nxt
+            cur = nxt
+        elif isinstance(cur, list) and k.isdigit():
+            idx = int(k)
+            while len(cur) <= idx:
+                cur.append({})
+            if not isinstance(cur[idx], (dict, list)):
+                cur[idx] = {}
+            cur = cur[idx]
+        else:
+            raise OpError(f"cannot descend into {type(cur).__name__} at {k!r}")
+    last = keys[-1]
+    val = parse_value(value, type_name)
+    if isinstance(cur, dict):
+        cur[last] = val
+    elif isinstance(cur, list) and last.isdigit():
+        idx = int(last)
+        while len(cur) <= idx:
+            cur.append(None)
+        cur[idx] = val
+    else:
+        raise OpError(f"cannot set {last!r} on {type(cur).__name__}")
+    out = json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
+    return to_file_nl(out, nl)
+
+
+def core_check(files):
+    lines = []
+    bad = 0
+    for path in files:
+        try:
+            text, raw = read_text(path)
+        except (OSError, UnicodeDecodeError) as e:
+            lines.append(f"{path}: ERROR {e}")
+            bad += 1
+            continue
+        bom = raw.startswith(BOM)
+        nl = "CRLF" if "\r\n" in text else "LF"
+        js = "-"
+        if path.lower().endswith(".json"):
+            try:
+                json.loads(text)
+                js = "ok"
+            except json.JSONDecodeError:
+                js = "INVALID"
+                bad += 1
+        if bom:
+            bad += 1
+        lines.append(
+            f"{path}: bytes={len(raw)} bom={'true' if bom else 'false'} "
+            f"nl={nl} json={js} sha256={sha256_hex(raw)[:12]}"
+        )
+    return "\n".join(lines), bad
+
+
+def core_read(path, head=None, tail=None, lines=None):
+    text, raw = read_text(path)
+    if b"\x00" in raw[:8192]:
+        raise OpError(f"{path}: binary file (refusing to decode as text)")
+    ls = text.splitlines()
+    if lines:
+        a, _, b = str(lines).partition("-")
+        start = max(1, int(a)) if a.strip() else 1
+        end = int(b) if b.strip() else len(ls)
+        ls = ls[start - 1:end]
+    elif head is not None:
+        ls = ls[:int(head)]
+    elif tail is not None:
+        n = int(tail)
+        ls = ls[-n:] if n > 0 else []
+    return "\n".join(ls) + ("\n" if ls else "")
+
+
+def _grep_scan(args):
+    path, rx, max_hits = args
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return [], []
+    if b"\x00" in raw[:8192]:
+        return [], [path]
+    text = raw.decode("utf-8-sig", errors="replace")
+    hits = []
+    for i, line in enumerate(text.splitlines(), 1):
+        if rx.search(line):
+            hits.append(f"{path}:{i}:{line}")
+            if len(hits) >= max_hits:
+                break
+    return hits, []
+
+
+def core_grep(pattern, files, ignore_case=False, max_matches=200):
+    rx = re.compile(str(pattern), re.IGNORECASE if ignore_case else 0)
+    max_matches = int(max_matches)
+    jobs = [(p, rx, max_matches) for p in files]
+    skipped = []
+    if len(files) >= 4:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            results = list(ex.map(_grep_scan, jobs))
+    else:
+        results = [_grep_scan(j) for j in jobs]
+    out = []
+    for hits, skip in results:
+        skipped.extend(skip)
+        for h in hits:
+            if len(out) < max_matches:
+                out.append(h)
+    return "\n".join(out), len(out), skipped
+
+
+def core_hash(files):
+    lines = []
+    for path in files:
+        with open(path, "rb") as fh:
+            lines.append(f"{sha256_hex(fh.read())}  {path}")
+    return "\n".join(lines)
+
+
+def core_run(op):
+    import subprocess
+
+    timeout = op.get("timeout", 120)
+    try:
+        timeout = int(timeout) if timeout is not None else 120
+    except (TypeError, ValueError):
+        timeout = 120
+    argv = op.get("argv")
+    if argv:
+        cmd = list(argv)
+        shell = False
+    elif op.get("cmd") is not None or op.get("command") is not None:
+        cmd_str = op.get("cmd") if op.get("cmd") is not None else op.get("command")
+        if os.name == "nt":
+            cmd = ["powershell", "-NoProfile", "-Command", str(cmd_str)]
+            shell = False
+        else:
+            cmd = str(cmd_str)
+            shell = True
+    else:
+        raise OpError("run: needs argv or cmd")
+    # never inherit our stdin: in serve mode it is the control channel
+    has_input = "input" in op and op.get("input") is not None
+    input_data = op.get("input") if has_input else None
+    if input_data is not None and not isinstance(input_data, str):
+        input_data = str(input_data)
+    r = subprocess.run(
+        cmd,
+        shell=shell,
+        cwd=op.get("cwd"),
+        capture_output=True,
+        stdin=subprocess.DEVNULL if input_data is None else None,
+        input=input_data,
+        text=True,
+        timeout=timeout,
+        encoding="utf-8",
+        errors="replace",
+    )
+    out = r.stdout or ""
+    if r.stderr:
+        out += ("[stderr]\n" + r.stderr) if out else r.stderr
+    if len(out) > 8000:
+        out = out[:8000] + "\n...[truncated]"
+    if r.returncode != 0:
+        raise OpError(f"exit {r.returncode}: {out.strip()}")
+    return out if out.strip() else "exit 0 (no output)"
+
+
+def op_hash_prefix(op):
+    for k in ("hash", "expect_hash", "expected_hash", "hash_prefix"):
+        v = op.get(k)
+        if v:
+            return str(v)
+    return None
+
+
+def op_path(op):
+    for k in ("path", "file"):
+        v = op.get(k)
+        if v is not None and str(v) != "":
+            return str(v)
+    return None
+
+
+def state_for(path, cache):
+    key = os.path.abspath(path)
+    if key in cache:
+        return cache[key]
+    if os.path.exists(path):
+        try:
+            text, raw = read_text(path)
+        except UnicodeDecodeError as e:
+            raise OpError(f"{path}: cannot decode as utf-8 text ({e})")
+        st = {
+            "path": path,
+            "existed": True,
+            "inmem": True,
+            "original_text": text,
+            "original_raw": raw,
+            "current": text,
+            "backup": True,
+            "sync": True,
+        }
+    else:
+        st = {
+            "path": path,
+            "existed": False,
+            "inmem": False,
+            "original_text": "",
+            "original_raw": None,
+            "current": "",
+            "backup": True,
+            "sync": True,
+        }
+    cache[key] = st
+    return st
+
+
+def check_op_hash(state, op):
+    prefix = op_hash_prefix(op)
+    if not prefix:
+        return
+    want = prefix.lower()
+    candidates = []
+    if state["original_raw"] is not None:
+        candidates.append(sha256_hex(state["original_raw"]))
+    if state["inmem"]:
+        candidates.append(sha256_hex(state["current"].encode(ENC)))
+    if not candidates:
+        raise OpError(f"{state['path']}: hash guard failed (file does not exist, expected prefix {prefix})")
+    if not any(c.startswith(want) for c in candidates):
+        raise OpError(
+            f"{state['path']}: hash guard failed (expected prefix {prefix}, "
+            f"actual {candidates[0][:12]})"
+        )
+
+
+def _op_text(op):
+    if "text" in op and op["text"] is not None:
+        t = op["text"]
+    elif op.get("from"):
+        return frag_text(str(op["from"]))
+    elif op.get("from_file"):
+        return frag_text(str(op["from_file"]))
+    else:
+        raise OpError("missing text")
+    if isinstance(t, bytes):
+        return t.decode("utf-8-sig")
+    if not isinstance(t, str):
+        raise OpError("text must be a string")
+    return t
+
+
+def apply_op_to_state(state, op):
+    """Apply one write op in memory. Returns replacement count or None."""
+    kind = op.get("op") or op.get("kind")
+    if kind == "set":
+        kind = "json-set"
+    if kind not in WRITE_OPS:
+        raise OpError(f"unknown op {kind!r}")
+    if op.get("backup") is False:
+        state["backup"] = False
+    if op.get("sync") is False:
+        state["sync"] = False
+    path = state["path"]
+    check_op_hash(state, op)
+    nl = dominant_nl(state["current"]) if state["current"] else "\n"
+    found = None
+    if kind == "write":
+        text = _op_text(op)
+        cur = to_file_nl(text.lstrip("\ufeff") if text.startswith("\ufeff") else text, nl)
+        state["current"] = cur
+        state["inmem"] = True
+    elif kind == "append":
+        frag = _op_text(op)
+        if frag.startswith("\ufeff"):
+            frag = frag[1:]
+        state["current"] = state["current"] + to_file_nl(frag, nl)
+        state["inmem"] = True
+    elif kind == "replace":
+        if not state["inmem"]:
+            raise OpError(f"{path}: file does not exist")
+        old = op.get("old")
+        new = op.get("new")
+        if old is None and op.get("old_file"):
+            old = frag_text(str(op["old_file"]))
+        if new is None and op.get("new_file"):
+            new = frag_text(str(op["new_file"]))
+        if old is None or new is None:
+            raise OpError(f"{path}: replace needs old and new")
+        if not isinstance(old, str):
+            old = str(old)
+        if not isinstance(new, str):
+            new = str(new)
+        try:
+            cur, found = apply_replace(state["current"], old, new, parse_count(op.get("count", "1")), nl)
+        except OpError as e:
+            raise OpError(f"{path}: {e}")
+        state["current"] = cur
+    elif kind == "json-set":
+        if not state["inmem"]:
+            raise OpError(f"{path}: file does not exist")
+        if op.get("key") is None:
+            raise OpError(f"{path}: json-set needs key")
+        try:
+            state["current"] = apply_json_set(
+                state["current"], op["key"], op.get("value"), op.get("type", "auto")
+            )
+        except OpError as e:
+            raise OpError(f"{path}: {e}")
+    check_json(path, state["current"])
+    return found
+
+
+def normalize_op(op):
+    op = dict(op)
+    p = op_path(op)
+    if p is not None:
+        op["file"] = p
+    h = op_hash_prefix(op)
+    if h:
+        op["expect_hash"] = h
+    return op
+
+
+def core_file_op(op):
+    op = normalize_op(op)
+    kind = "json-set" if op.get("op") == "set" else op.get("op")
+    op["op"] = kind
+    path = op.get("file")
+    if not path:
+        raise OpError(f"{kind}: missing file/path")
+    cache = {}
+    state = state_for(path, cache)
+    # backup/sync defaults: absent means true (see apply_op_to_state)
+    found = apply_op_to_state(state, op)
+    write_atomic(path, state["current"], backup=state["backup"], sync=state["sync"])
+    if kind == "write":
+        return f"written {path} ({len(state['current'].encode(ENC))} bytes)"
+    if kind == "append":
+        return f"appended {path}"
+    if kind == "replace":
+        return f"{found} replacement(s) in {path}"
+    return f"set {op.get('key')} in {path}"
+
+
+def op_files(op):
+    files = op.get("files")
+    if files is None:
+        f = op_path(op)
+        if f is not None:
+            files = [f]
+        else:
+            files = []
+    if isinstance(files, str):
+        files = [files]
+    return list(files)
+
+
+def execute_op(op):
+    kind = op.get("op") or op.get("kind")
+    if kind == "set":
+        kind = "json-set"
+    if kind == "ping":
+        return "pong"
+    if kind == "echo":
+        if "text" in op and op["text"] is not None:
+            return str(op["text"])
+        if "echo" in op:
+            return str(op["echo"])
+        return str(op.get("message", ""))
+    if kind in WRITE_OPS:
+        return core_file_op(op)
+    if kind == "read":
+        p = op_path(op)
+        if not p:
+            raise OpError("read: missing file/path")
+        return core_read(p, op.get("head"), op.get("tail"), op.get("lines"))
+    if kind == "grep":
+        ignore = bool(op.get("ignore_case") or op.get("i") or op.get("case_insensitive"))
+        maxm = op.get("max", op.get("max_matches", 200))
+        out, count, _ = core_grep(op.get("pattern", ""), op_files(op), ignore, maxm)
+        return out if out else "0 matches"
+    if kind == "hash":
+        return core_hash(op_files(op))
+    if kind == "check":
+        text, bad = core_check(op_files(op))
+        if bad:
+            raise OpError(text)
+        return text
+    if kind == "run":
+        return core_run(op)
+    raise OpError(f"unknown op {kind!r}")
+
+
+def unified_diff(path, old, new):
+    if old == new:
+        return ""
+    diff = list(
+        difflib.unified_diff(
+            old.splitlines(), new.splitlines(), fromfile=path, tofile=path, lineterm=""
+        )
+    )
+    return ("\n".join(diff) + "\n") if diff else ""
+
+
+def op_batch(args):
+    try:
+        if getattr(args, "ops", None) == "-":
+            raw_text = sys.stdin.buffer.read().decode("utf-8-sig")
+        elif getattr(args, "ops", None):
+            raw_text = frag_text(args.ops)
+        else:
+            return fail("batch needs --ops FILE-or-dash")
+        payload = json.loads(raw_text)
+    except Exception as e:
+        return fail(f"batch: cannot load payload: {e}")
+    mode = "sequential"
+    dry_run = bool(getattr(args, "dry_run", False))
+    if isinstance(payload, dict):
+        ops = payload.get("ops")
+        mode = str(payload.get("mode") or "sequential")
+        if payload.get("dry_run"):
+            dry_run = True
+        if payload.get("dry-run"):
+            dry_run = True
+    elif isinstance(payload, list):
+        ops = payload
+        mode = str(getattr(args, "mode", None) or "sequential")
+    else:
+        return fail("batch: payload must be an object {mode,dry_run,ops} or a list of ops")
+    if not isinstance(ops, list):
+        return fail("batch: ops must be a list")
+    # validate EVERY op in memory first; write nothing on any failure
+    cache = {}
+    order = []
+    for i, op in enumerate(ops):
+        label = f"op {i} (index {i})"
+        if not isinstance(op, dict):
+            return fail(f"batch {label} failed: op must be an object; nothing written")
+        op = dict(op)
+        if op.get("op") == "set":
+            op["op"] = "json-set"
+        path = op_path(op)
+        if path is None:
+            path = getattr(args, "file", None)
+        if path is None:
+            return fail(f"batch {label} failed: missing path/file; nothing written")
+        if getattr(args, "no_backup", False) and "backup" not in op:
+            op["backup"] = False
+        if getattr(args, "no_fsync", False) and "sync" not in op:
+            op["sync"] = False
+        if getattr(args, "hash_prefix", None) and not op_hash_prefix(op):
+            op["hash"] = args.hash_prefix
+        try:
+            state = state_for(path, cache)
+            if os.path.abspath(path) not in [os.path.abspath(s["path"]) for s in order]:
+                order.append(state)
+            apply_op_to_state(state, op)
+        except OpError as e:
+            return fail(f"batch {label} failed: {e}; nothing written")
+        except (KeyError, ValueError, TypeError, json.JSONDecodeError) as e:
+            return fail(f"batch {label} failed: {type(e).__name__}: {e}; nothing written")
+    changed = []
+    diffs = []
+    for state in order:
+        if not state["inmem"]:
+            continue
+        if state["current"] != state["original_text"] or not state["existed"]:
+            changed.append(state)
+            diffs.append(unified_diff(state["path"], state["original_text"], state["current"]))
+    if not dry_run and changed:
+        def _write_one(st):
+            write_atomic(st["path"], st["current"], backup=st["backup"], sync=st["sync"])
+            return st["path"]
+
+        try:
+            if mode == "parallel" and len(changed) > 1:
+                from concurrent.futures import ThreadPoolExecutor
+
+                with ThreadPoolExecutor(max_workers=min(8, len(changed))) as ex:
+                    list(ex.map(_write_one, changed))
+            else:
+                for st in changed:
+                    _write_one(st)
+        except OSError as e:
+            return fail(f"batch: write failed: {e}")
+    sys.stdout.write("".join(diffs))
+    return 0
+
+
+def _source_text(args):
+    if getattr(args, "text", None) is not None:
+        return args.text
+    if getattr(args, "text_pos", None) is not None:
+        return args.text_pos
+    if getattr(args, "from_file", None):
+        return frag_text(args.from_file)
+    return None
+
+
+def _standalone_write_op(args, kind, text):
+    op = {
+        "op": kind,
+        "path": args.file,
+        "text": text,
+        "hash": getattr(args, "hash_prefix", None),
+        "backup": not getattr(args, "no_backup", False),
+        "sync": not getattr(args, "no_fsync", False),
+    }
+    cache = {}
+    state = state_for(args.file, cache)
+    found = apply_op_to_state(state, op)
+    return state, found
+
+
+def op_write(args):
+    text = _source_text(args)
+    if text is None:
+        return fail("write needs --from FILE or --text TEXT")
+    try:
+        state, _ = _standalone_write_op(args, "write", text)
+    except OpError as e:
+        return fail(f"{e}; file untouched")
+    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"])
+    print(f"{args.file}: written ({len(state['current'].encode(ENC))} bytes, no BOM)")
+    return 0
+
+
+def op_append(args):
+    text = _source_text(args)
+    if text is None:
+        return fail("append needs --from FILE or --text TEXT")
+    try:
+        state, _ = _standalone_write_op(args, "append", text)
+    except OpError as e:
+        return fail(f"{e}; file untouched")
+    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"])
+    print(f"{args.file}: appended {len(text.encode(ENC))} bytes")
+    return 0
+
+
+def op_replace(args):
+    old = getattr(args, "old", None)
+    new = getattr(args, "new", None)
+    extra = getattr(args, "old_new", None) or []
+    if old is None and len(extra) >= 1:
+        old = extra[0]
+    if new is None and len(extra) >= 2:
+        new = extra[1]
+    if old is None and getattr(args, "old_file", None):
+        old = frag_text(args.old_file)
+    if new is None and getattr(args, "new_file", None):
+        new = frag_text(args.new_file)
+    if old is None or new is None:
+        return fail("replace needs OLD NEW (or --old/--new)")
+    op = {
+        "op": "replace",
+        "path": args.file,
+        "old": old,
+        "new": new,
+        "count": getattr(args, "count", "1"),
+        "hash": getattr(args, "hash_prefix", None),
+        "backup": not getattr(args, "no_backup", False),
+        "sync": not getattr(args, "no_fsync", False),
+    }
+    try:
+        cache = {}
+        state = state_for(args.file, cache)
+        found = apply_op_to_state(state, op)
+    except OpError as e:
+        return fail(f"{e}; file untouched")
+    if getattr(args, "dry_run", False):
+        print(f"{args.file}: dry-run OK, {found} replacement(s) would apply")
+        return 0
+    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"])
+    print(f"{args.file}: {found} replacement(s) applied")
+    return 0
+
+
+def op_json_set(args):
+    op = {
+        "op": "json-set",
+        "path": args.file,
+        "key": args.key,
+        "value": args.value,
+        "type": getattr(args, "type_name", None) or getattr(args, "type", "auto"),
+        "hash": getattr(args, "hash_prefix", None),
+        "backup": not getattr(args, "no_backup", False),
+        "sync": not getattr(args, "no_fsync", False),
+    }
+    try:
+        cache = {}
+        state = state_for(args.file, cache)
+        apply_op_to_state(state, op)
+    except OpError as e:
+        return fail(f"{e}; file untouched")
+    if getattr(args, "dry_run", False):
+        print(f"{args.file}: dry-run OK, would set {args.key}")
+        return 0
+    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"])
+    print(f"{args.file}: set {args.key}")
+    return 0
+
+
+def op_strip_bom(args):
+    for path in args.files:
+        _, raw = read_text(path)
+        if raw.startswith(BOM):
+            text, _ = read_text(path)
+            write_atomic(path, text, backup=False)
+            print(f"{path}: BOM stripped")
+        else:
+            print(f"{path}: no BOM")
+    return 0
+
+
+def op_check(args):
+    text, bad = core_check(args.files)
+    print(text)
+    return 1 if bad else 0
+
+
+def op_read(args):
+    try:
+        sys.stdout.write(core_read(args.file, args.head, args.tail, args.lines))
+    except OpError as e:
+        return fail(str(e))
+    return 0
+
+
+def op_grep(args):
+    out, count, skipped = core_grep(args.pattern, args.files, args.ignore_case, args.max)
+    if out:
+        print(out)
+    for p in skipped:
+        print(f"edit.py: skipped binary {p}", file=sys.stderr)
+    return 0 if count else 1
+
+
+def op_hash(args):
+    try:
+        print(core_hash(args.files))
+    except OSError as e:
+        return fail(str(e))
+    return 0
+
+
+def load_ops(source):
+    if source == "-":
+        data = sys.stdin.buffer.read().decode("utf-8-sig")
+    else:
+        data = frag_text(source)
+    t = data.strip()
+    if t.startswith("{"):
+        payload = json.loads(t)
+        if isinstance(payload, dict) and isinstance(payload.get("ops"), list):
+            return payload["ops"]
+    if t.startswith("["):
+        ops = json.loads(t)
+        if not isinstance(ops, list):
+            raise OpError("ops JSON must be a list")
+        return ops
+    return [json.loads(l) for l in t.splitlines() if l.strip()]
+
+
+def _run_one(i_op):
+    import time
+
+    i, op = i_op
+    t0 = time.perf_counter()
+    try:
+        out = execute_op(op)
+        return (i, op.get("op", "?"), True, out, round((time.perf_counter() - t0) * 1000))
+    except Exception as e:
+        return (i, op.get("op", "?"), False, f"{type(e).__name__}: {e}", round((time.perf_counter() - t0) * 1000))
+
+
+def op_exec(args):
+    try:
+        ops = load_ops(args.ops)
+    except Exception as e:
+        return fail(f"cannot load ops: {e}")
+    if args.mode == "parallel":
+        seen = {}
+        for i, op in enumerate(ops):
+            if op.get("op") in WRITE_OPS:
+                f = op_path(op)
+                if f in seen:
+                    return fail(f"parallel mode: ops {seen[f]} and {i} both write {f}; refused before executing anything")
+                seen[f] = i
+    results = [None] * len(ops)
+    ok_count = 0
+    if args.mode == "sequential":
+        stopped = False
+        for i, op in enumerate(ops):
+            if stopped:
+                results[i] = (i, op.get("op", "?"), False, "SKIPPED (earlier failure)", 0)
+                continue
+            r = _run_one((i, op))
+            results[i] = r
+            print(f"[{i}] {r[1]} {'OK' if r[2] else 'FAIL'} {r[4]}ms", flush=True)
+            if r[2]:
+                ok_count += 1
+            elif not args.continue_on_error:
+                stopped = True
+    else:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        with ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
+            futs = {ex.submit(_run_one, (i, op)): i for i, op in enumerate(ops)}
+            for fut in as_completed(futs):
+                r = fut.result()
+                results[r[0]] = r
+                print(f"[{r[0]}] {r[1]} {'OK' if r[2] else 'FAIL'} {r[4]}ms", flush=True)
+                if r[2]:
+                    ok_count += 1
+    for r in results:
+        if r and not r[2]:
+            print(f"  op{r[0]} {r[1]}: {r[3][:400]}")
+    print(f"exec: {ok_count}/{len(ops)} ok mode={args.mode}")
+    return 0 if ok_count == len(ops) else 1
+
+
+def op_serve(args):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    lock = threading.Lock()
+
+    def emit(obj):
+        with lock:
+            sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+    def handle(req):
+        t0 = time.perf_counter()
+        try:
+            out = execute_op(req)
+            return {"id": req.get("id"), "ok": True, "out": out, "ms": round((time.perf_counter() - t0) * 1000, 1)}
+        except Exception as e:
+            return {
+                "id": req.get("id"),
+                "ok": False,
+                "error": f"{type(e).__name__}: {e}",
+                "ms": round((time.perf_counter() - t0) * 1000, 1),
+            }
+
+    pool = ThreadPoolExecutor(max_workers=8)
+    try:
+        while True:
+            line = sys.stdin.buffer.readline()
+            if not line:
+                break
+            line = line.decode("utf-8-sig").strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except json.JSONDecodeError:
+                emit({"id": None, "ok": False, "error": "bad json request", "ms": 0})
+                continue
+            if not isinstance(req, dict):
+                emit({"id": None, "ok": False, "error": "bad json request", "ms": 0})
+                continue
+            if req.get("async"):
+                fut = pool.submit(handle, req)
+                fut.add_done_callback(lambda f: emit(f.result()))
+            else:
+                emit(handle(req))
+    finally:
+        pool.shutdown(wait=True)
+    return 0
+
+
+def _add_hash_flags(p):
+    p.add_argument("--hash", dest="hash_prefix", default=None, help="sha256 prefix guard")
+    p.add_argument("--hash-prefix", dest="hash_prefix", default=None)
+    p.add_argument("--expect-hash", dest="hash_prefix", default=None)
+
+
+def _add_write_flags(p):
+    p.add_argument("--no-backup", action="store_true")
+    p.add_argument("--no-fsync", action="store_true")
+    _add_hash_flags(p)
+
+
+def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    p = argparse.ArgumentParser(description="BOM-proof atomic editor (gauntlet SPEC).")
+    sub = p.add_subparsers(dest="op", required=True)
+
+    s = sub.add_parser("strip-bom")
+    s.add_argument("files", nargs="+")
+    s.set_defaults(fn=op_strip_bom)
+
+    w = sub.add_parser("write")
+    w.add_argument("file")
+    w.add_argument("text_pos", nargs="?", default=None)
+    w.add_argument("--from", dest="from_file")
+    w.add_argument("--text")
+    _add_write_flags(w)
+    w.set_defaults(fn=op_write)
+
+    a = sub.add_parser("append")
+    a.add_argument("file")
+    a.add_argument("text_pos", nargs="?", default=None)
+    a.add_argument("--from", dest="from_file")
+    a.add_argument("--text")
+    _add_write_flags(a)
+    a.set_defaults(fn=op_append)
+
+    r = sub.add_parser("replace")
+    r.add_argument("file")
+    r.add_argument("old_new", nargs="*", help="OLD NEW (positional form)")
+    r.add_argument("--old")
+    r.add_argument("--new")
+    r.add_argument("--old-file")
+    r.add_argument("--new-file")
+    r.add_argument("--count", default="1", help="N, >=N, or any (default 1)")
+    r.add_argument("--dry-run", action="store_true")
+    _add_write_flags(r)
+    r.set_defaults(fn=op_replace)
+
+    j = sub.add_parser("json-set", aliases=["set"])
+    j.add_argument("file")
+    j.add_argument("key")
+    j.add_argument("value")
+    j.add_argument("--type", dest="type_name", default="auto", choices=["auto", "str", "int", "bool", "float"])
+    j.add_argument("--dry-run", action="store_true")
+    _add_write_flags(j)
+    j.set_defaults(fn=op_json_set)
+
+    b = sub.add_parser("batch")
+    b.add_argument("file", nargs="?", default=None, help="legacy single-file batch only")
+    b.add_argument("--ops", required=True, help="payload JSON file, or - for stdin")
+    b.add_argument("--mode", choices=["sequential", "parallel"], default="sequential")
+    b.add_argument("--dry-run", action="store_true")
+    _add_write_flags(b)
+    b.set_defaults(fn=op_batch)
+
+    c = sub.add_parser("check")
+    c.add_argument("files", nargs="+")
+    c.set_defaults(fn=op_check)
+
+    rd = sub.add_parser("read")
+    rd.add_argument("file")
+    rd.add_argument("--head", type=int)
+    rd.add_argument("--tail", type=int)
+    rd.add_argument("--lines", help="A-B 1-based inclusive")
+    rd.set_defaults(fn=op_read)
+
+    g = sub.add_parser("grep")
+    g.add_argument("pattern")
+    g.add_argument("files", nargs="+")
+    g.add_argument("-i", "--ignore-case", "--case-insensitive", dest="ignore_case", action="store_true")
+    g.add_argument("--max", type=int, default=200)
+    g.add_argument("--max-matches", dest="max", type=int, default=200)
+    g.set_defaults(fn=op_grep)
+
+    hh = sub.add_parser("hash")
+    hh.add_argument("files", nargs="+")
+    hh.set_defaults(fn=op_hash)
+
+    ex = sub.add_parser("exec")
+    ex.add_argument("--ops", required=True, help="JSON list or JSONL ops file, or - for stdin")
+    ex.add_argument("--mode", choices=["sequential", "parallel"], default="sequential")
+    ex.add_argument("--workers", type=int, default=8)
+    ex.add_argument("--continue-on-error", action="store_true")
+    ex.set_defaults(fn=op_exec)
+
+    sv = sub.add_parser("serve")
+    sv.set_defaults(fn=op_serve)
+
+    args = p.parse_args(argv)
+    try:
+        return args.fn(args)
+    except FileNotFoundError as e:
+        return fail(str(e))
+    except json.JSONDecodeError as e:
+        return fail(f"JSON parse error, file untouched: {e}")
+    except OpError as e:
+        return fail(str(e))
+    except OSError as e:
+        return fail(str(e))
+    except UnicodeDecodeError as e:
+        return fail(str(e))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

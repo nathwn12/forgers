@@ -1,0 +1,2745 @@
+#!/usr/bin/env python3
+"""BOM-proof atomic editor (edit-gauntlet SPEC implementation, Python).
+
+Guarantees: UTF-8 output without BOM (reading strips BOM), per-file
+newline preservation, atomic writes (temp file in same directory +
+rename, no temp leftovers), .pre-edit.bak backups unless disabled,
+JSON parse-check before any write, count and hash guards that leave
+the target byte-identical on failure. Batch validates every op in
+memory first (all-or-nothing across files) and prints a unified diff
+per changed file. Serve is JSONL on stdin/stdout (async pool allowed).
+"""
+import os
+import sys
+
+# Heavy stdlib modules (argparse, difflib, hashlib, json, re, tempfile) are
+# imported lazily inside the branches that need them: measured on this host,
+# importing all of them at startup cost tens of ms per cold invocation
+# (tempfile alone measured ~27ms over the `python -c pass` floor).
+
+ENC = "utf-8"
+BOM = b"\xef\xbb\xbf"
+_UTF16_LE_BOM = b"\xff\xfe"
+_UTF16_BE_BOM = b"\xfe\xff"
+WRITE_OPS = ("replace", "json-set", "write", "append", "toml-set", "env-set")
+
+
+class OpError(Exception):
+    pass
+
+
+def sniff_encoding(raw):
+    if raw.startswith(_UTF16_LE_BOM):
+        return "utf-16-le"
+    if raw.startswith(_UTF16_BE_BOM):
+        return "utf-16-be"
+    if raw.startswith(BOM):
+        return "utf-8"
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        if b"\x00" in raw[:8192]:
+            return "utf-8"
+        return "latin-1"
+    return "utf-8"
+
+
+def has_bom(raw):
+    return raw.startswith(BOM) or raw.startswith(_UTF16_LE_BOM) or raw.startswith(_UTF16_BE_BOM)
+
+
+def decode_raw(raw, enc=None):
+    if enc is None:
+        enc = sniff_encoding(raw)
+    if enc == "utf-16-le":
+        body = raw[len(_UTF16_LE_BOM):] if raw.startswith(_UTF16_LE_BOM) else raw
+        return body.decode("utf-16-le"), enc
+    if enc == "utf-16-be":
+        body = raw[len(_UTF16_BE_BOM):] if raw.startswith(_UTF16_BE_BOM) else raw
+        return body.decode("utf-16-be"), enc
+    if enc == "latin-1":
+        return raw.decode("latin-1"), enc
+    body = raw[len(BOM):] if raw.startswith(BOM) else raw
+    return body.decode("utf-8"), enc
+
+
+def _clean_decode_msg(exc):
+    enc = str(getattr(exc, "encoding", "") or "").lower()
+    if enc.startswith("latin"):
+        return "cannot encode as latin-1 text"
+    if enc.startswith("utf-16") or enc.startswith("utf16"):
+        return "cannot decode as utf-16 text"
+    return "cannot decode as utf-8 text"
+
+
+def decode_strict(raw, path):
+    enc = sniff_encoding(raw)
+    try:
+        text, _ = decode_raw(raw, enc)
+    except UnicodeDecodeError:
+        if enc.startswith("utf-16"):
+            raise OpError(f"{path}: cannot decode as utf-16 text")
+        raise OpError(f"{path}: cannot decode as utf-8 text")
+    return text, enc
+
+
+def encode_text(text, enc):
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    if enc == "utf-16-le":
+        return _UTF16_LE_BOM + text.encode("utf-16-le")
+    if enc == "utf-16-be":
+        return _UTF16_BE_BOM + text.encode("utf-16-be")
+    if enc == "latin-1":
+        try:
+            return text.encode("latin-1")
+        except UnicodeEncodeError:
+            raise OpError("cannot encode as latin-1 text")
+    return text.encode("utf-8")
+
+
+def decode_clean(raw, path):
+    enc = sniff_encoding(raw)
+    if enc == "utf-8":
+        if b"\x00" in raw[:8192]:
+            raise OpError(f"{path}: binary file (refusing to decode as text)")
+        text, _ = decode_strict(raw, path)
+        return text, enc
+    if enc == "latin-1":
+        text, _ = decode_strict(raw, path)
+        return text, enc
+    text, _ = decode_strict(raw, path)
+    if "\x00" in text:
+        raise OpError(f"{path}: binary file (refusing to decode as text)")
+    return text, enc
+
+
+def read_text(path):
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    text, _enc = decode_strict(raw, path)
+    return text, raw
+
+
+def dominant_nl(text):
+    return "\r\n" if "\r\n" in text else "\n"
+
+
+def to_file_nl(fragment, nl):
+    f = fragment.replace("\r\n", "\n").replace("\r", "\n")
+    return f.replace("\n", nl) if nl == "\r\n" else f
+
+
+def sha256_hex(raw):
+    import hashlib
+
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _mkstemp(dir_path):
+    # tempfile.mkstemp equivalent (same naming scheme) without importing
+    # tempfile, whose import cost ~27ms over the interpreter floor here.
+    for _ in range(100):
+        candidate = os.path.join(dir_path, f".edit-{os.getpid()}-{os.urandom(6).hex()}.tmp")
+        try:
+            fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            continue
+        return fd, candidate
+    raise OSError("cannot create temp file")
+
+
+def write_atomic(path, text, backup=True, sync=True, enc="utf-8"):
+    if os.path.islink(path) and not os.path.exists(path):
+        raise OpError(f"{path}: dangling symlink (refusing to write)")
+    target = os.path.realpath(path)
+    data = encode_text(text, enc)
+    assert not data.startswith(BOM), "refusing to emit a BOM"
+    d = os.path.dirname(target)
+    os.makedirs(d, exist_ok=True)
+    if backup and os.path.exists(target):
+        with open(target, "rb") as fh:
+            orig = fh.read()
+        with open(target + ".pre-edit.bak", "wb") as fh:
+            fh.write(orig)
+    try:
+        st_nlink = os.stat(target).st_nlink
+    except OSError:
+        st_nlink = 1
+    if st_nlink > 1:
+        # Hardlinked target: write in place so every link keeps the same
+        # inode (temp+rename would silently break the link set).
+        with open(target, "r+b") as fh:
+            fh.seek(0)
+            fh.truncate(0)
+            fh.write(data)
+            fh.flush()
+            if sync:
+                os.fsync(fh.fileno())
+        return
+    fd, tmp = _mkstemp(d)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            if sync:
+                os.fsync(fh.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _strip_jsonc(text):
+    """Strict-JSON view of JSONC text: comments removed, trailing commas dropped.
+
+    Strings are copied verbatim (comment markers inside strings survive).
+    Used only to parse-check JSONC; the stored bytes keep their comments.
+    """
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c == '"':
+            j = i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            out.append(text[i:j])
+            i = j
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j == -1 else j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j == -1 else j + 2
+        else:
+            out.append(c)
+            i += 1
+    stripped = "".join(out)
+    out = []
+    i = 0
+    n = len(stripped)
+    while i < n:
+        c = stripped[i]
+        if c == '"':
+            j = i + 1
+            while j < n:
+                if stripped[j] == "\\":
+                    j += 2
+                    continue
+                if stripped[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            out.append(stripped[i:j])
+            i = j
+        elif c == ",":
+            j = i + 1
+            while j < n and stripped[j] in " \t\r\n":
+                j += 1
+            if j < n and stripped[j] in "}]":
+                i += 1
+            else:
+                out.append(c)
+                i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def check_json(path, text):
+    if path.lower().endswith(".json"):
+        import json
+
+        try:
+            json.loads(text)
+        except json.JSONDecodeError as e:
+            try:
+                json.loads(_strip_jsonc(text))
+                return
+            except Exception:
+                pass
+            raise OpError(f"{path}: invalid JSON ({e.msg} line {e.lineno} col {e.colno})")
+
+
+def frag_text(path):
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    text, _enc = decode_strict(raw, path)
+    return text
+
+
+def fail(msg):
+    print(f"edit.py: error: {msg}", file=sys.stderr)
+    return 2
+
+
+def _write_stdout(text):
+    # Write LF-terminated bytes directly: sys.stdout text mode on Windows
+    # translates "\n" to CRLF, which makes batch diffs unapplyable by git.
+    data = text.encode("utf-8") if isinstance(text, str) else text
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is not None:
+        try:
+            buf.write(data)
+            buf.flush()
+            return
+        except Exception:
+            pass
+    sys.stdout.write(data.decode("utf-8") if isinstance(data, (bytes, bytearray)) else text)
+    sys.stdout.flush()
+
+
+def parse_count(spec):
+    if spec is None:
+        return ("eq", 1)
+    if isinstance(spec, bool):
+        raise OpError(f"invalid count spec {spec!r}")
+    if isinstance(spec, int):
+        return ("eq", spec)
+    s = str(spec).strip()
+    if s.lower() == "any":
+        return ("any", 0)
+    if s.startswith(">="):
+        return ("min", int(s[2:].strip()))
+    return ("eq", int(s))
+
+
+def count_ok(found, spec):
+    kind, n = spec
+    if kind == "any":
+        return True
+    if kind == "min":
+        return found >= n
+    return found == n
+
+
+def apply_replace(text, old, new, count_spec, nl):
+    if old == "":
+        raise OpError("replace: old must not be empty")
+    old = to_file_nl(old, nl)
+    new = to_file_nl(new, nl)
+    found = text.count(old)
+    if not count_ok(found, count_spec):
+        kind, n = count_spec
+        want = "any" if kind == "any" else (f">={n}" if kind == "min" else str(n))
+        raise OpError(f"count guard failed (expected {want}, found {found})")
+    return text.replace(old, new), found
+
+
+_INT_RE = None
+_FLOAT_RE = None
+
+
+def parse_value(raw, type_name):
+    """SPEC auto: true/false->bool, integer->int, float->float, null->null, else str."""
+    global _INT_RE, _FLOAT_RE
+
+    type_name = type_name or "auto"
+    if not isinstance(raw, str):
+        if type_name == "str":
+            if isinstance(raw, bool):
+                return "true" if raw else "false"
+            if raw is None:
+                return "null"
+            return str(raw)
+        if type_name == "int":
+            return int(raw)
+        if type_name == "float":
+            return float(raw)
+        if type_name == "bool":
+            return bool(raw)
+        return raw
+    if type_name == "str":
+        return raw
+    low = raw.lower()
+    if type_name == "bool":
+        if low in ("true", "1"):
+            return True
+        if low in ("false", "0"):
+            return False
+        raise OpError(f"invalid bool value {raw!r}")
+    if type_name == "int":
+        return int(raw)
+    if type_name == "float":
+        return float(raw)
+    # auto
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if low == "null":
+        return None
+    if _INT_RE is None:
+        import re as _re
+
+        _INT_RE = _re.compile(r"^[+-]?\d+$")
+        _FLOAT_RE = _re.compile(r"^[+-]?(\d+\.\d*|\.\d+|\d+)([eE][+-]?\d+)?$")
+    if _INT_RE.match(raw):
+        return int(raw)
+    if _FLOAT_RE.match(raw) and ("." in raw or "e" in low):
+        return float(raw)
+    return raw
+
+
+def _json_path_exists(obj, keys):
+    cur = obj
+    for seg in keys:
+        if isinstance(cur, dict):
+            if seg not in cur:
+                return False
+            cur = cur[seg]
+        elif isinstance(cur, list):
+            if not str(seg).isdigit():
+                return False
+            idx = int(seg)
+            if idx >= len(cur):
+                return False
+            cur = cur[idx]
+        else:
+            return False
+    return True
+
+
+def _json_skip_ws(text, i):
+    # Whitespace plus JSONC comments (// and /* */) between tokens. Strict
+    # JSON contains neither, so this is a no-op for plain JSON spans.
+    n = len(text)
+    while i < n:
+        if text[i] in " \t\r\n":
+            i += 1
+            continue
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j == -1 else j
+            continue
+        if text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j == -1 else j + 2
+            continue
+        break
+    return i
+
+
+def _json_value_end(text, i):
+    n = len(text)
+    if i >= n:
+        raise ValueError("unexpected end of JSON")
+    c = text[i]
+    if c == '"':
+        i += 1
+        while i < n:
+            ch = text[i]
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                return i + 1
+            i += 1
+        raise ValueError("unterminated string")
+    if c in "{[":
+        depth = 0
+        while i < n:
+            ch = text[i]
+            if ch == '"':
+                i = _json_value_end(text, i)
+                continue
+            if text.startswith("//", i):
+                j = text.find("\n", i)
+                i = n if j == -1 else j
+                continue
+            if text.startswith("/*", i):
+                j = text.find("*/", i + 2)
+                i = n if j == -1 else j + 2
+                continue
+            if ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+                if depth == 0:
+                    return i + 1
+            i += 1
+        raise ValueError("unterminated container")
+    j = i
+    while (
+        j < n
+        and text[j] not in " \t\r\n,}]"
+        and not text.startswith("//", j)
+        and not text.startswith("/*", j)
+    ):
+        j += 1
+    return j
+
+
+def _json_find_span(text, keys):
+    """Locate (start,end) of the value for dotted keys in raw JSON text.
+
+    Scanner respects strings/escapes and bracket nesting. For duplicate
+    object keys the last occurrence wins, matching json.loads semantics.
+    Returns None when the path cannot be located in the text.
+    """
+    try:
+        import json as _json
+
+        pos = _json_skip_ws(text, 0)
+        if pos >= len(text) or text[pos] not in "{[":
+            return None
+        cur = pos
+        for seg_index, seg in enumerate(keys):
+            last = seg_index == len(keys) - 1
+            if text[cur] == "{":
+                i = _json_skip_ws(text, cur + 1)
+                if i < len(text) and text[i] == "}":
+                    return None
+                found = None
+                while i < len(text):
+                    i = _json_skip_ws(text, i)
+                    if i < len(text) and text[i] == "}":
+                        break
+                    if i >= len(text) or text[i] != '"':
+                        return None
+                    ks = i
+                    ke = _json_value_end(text, i)
+                    try:
+                        kstr = _json.loads(text[ks:ke])
+                    except Exception:
+                        return None
+                    i = _json_skip_ws(text, ke)
+                    if i >= len(text) or text[i] != ":":
+                        return None
+                    i = _json_skip_ws(text, i + 1)
+                    vs = i
+                    ve = _json_value_end(text, i)
+                    if kstr == seg:
+                        found = (vs, ve)
+                    i = _json_skip_ws(text, ve)
+                    if i < len(text) and text[i] == ",":
+                        i += 1
+                        continue
+                    if i < len(text) and text[i] == "}":
+                        break
+                    return None
+                if found is None:
+                    return None
+                if last:
+                    return found
+                cur = found[0]
+                if cur >= len(text) or text[cur] not in "{[":
+                    return None
+            elif text[cur] == "[":
+                if not str(seg).isdigit():
+                    return None
+                want = int(seg)
+                i = _json_skip_ws(text, cur + 1)
+                if i < len(text) and text[i] == "]":
+                    return None
+                found = None
+                idx = 0
+                while i < len(text):
+                    i = _json_skip_ws(text, i)
+                    if i < len(text) and text[i] == "]":
+                        break
+                    vs = i
+                    ve = _json_value_end(text, i)
+                    if idx == want:
+                        found = (vs, ve)
+                        break
+                    i = _json_skip_ws(text, ve)
+                    if i < len(text) and text[i] == ",":
+                        i += 1
+                        idx += 1
+                        continue
+                    return None
+                if found is None:
+                    return None
+                if last:
+                    return found
+                cur = found[0]
+                if cur >= len(text) or text[cur] not in "{[":
+                    return None
+            else:
+                return None
+        return None
+    except Exception:
+        return None
+
+
+def apply_json_set(text, key, value, type_name):
+    import json
+
+    nl = dominant_nl(text)
+    strict = True
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError as e:
+        try:
+            obj = json.loads(_strip_jsonc(text))
+            strict = False
+        except Exception:
+            raise OpError(f"invalid JSON ({e.msg} line {e.lineno} col {e.colno})")
+    if not isinstance(obj, dict):
+        raise OpError("top level is not a JSON object")
+    keys = str(key).split(".")
+    val = parse_value(value, type_name)
+    if _json_path_exists(obj, keys):
+        span = _json_find_span(text, keys)
+        if span is not None:
+            start, end = span
+            compact = json.dumps(val, ensure_ascii=False, separators=(",", ":"))
+            return text[:start] + compact + text[end:]
+        if not strict:
+            raise OpError("cannot set key in JSONC file: comments would be lost by a structured rewrite")
+    elif not strict:
+        raise OpError("cannot create key in JSONC file: comments would be lost by a structured rewrite")
+    cur = obj
+    for k in keys[:-1]:
+        if isinstance(cur, dict):
+            nxt = cur.get(k)
+            if not isinstance(nxt, (dict, list)):
+                nxt = {}
+                cur[k] = nxt
+            cur = nxt
+        elif isinstance(cur, list) and k.isdigit():
+            idx = int(k)
+            while len(cur) <= idx:
+                cur.append({})
+            if not isinstance(cur[idx], (dict, list)):
+                cur[idx] = {}
+            cur = cur[idx]
+        else:
+            raise OpError(f"cannot descend into {type(cur).__name__} at {k!r}")
+    last = keys[-1]
+    if isinstance(cur, dict):
+        cur[last] = val
+    elif isinstance(cur, list) and last.isdigit():
+        idx = int(last)
+        while len(cur) <= idx:
+            cur.append(None)
+        cur[idx] = val
+    else:
+        raise OpError(f"cannot set {last!r} on {type(cur).__name__}")
+    out = json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
+    return to_file_nl(out, nl)
+
+
+def core_check(files):
+    lines = []
+    bad = 0
+    for path in files:
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read()
+        except OSError as e:
+            lines.append(f"{path}: ERROR {e}")
+            bad += 1
+            continue
+        bom = has_bom(raw)
+        enc = sniff_encoding(raw)
+        try:
+            text, _ = decode_raw(raw, enc)
+            decodable = True
+        except UnicodeDecodeError:
+            text = None
+            decodable = False
+        if decodable:
+            nl = "CRLF" if "\r\n" in text else "LF"
+        else:
+            nl = "CRLF" if b"\r\n" in raw else "LF"
+        js = "-"
+        if decodable and enc != "latin-1" and path.lower().endswith(".json"):
+            import json
+
+            try:
+                json.loads(text)
+                js = "ok"
+            except json.JSONDecodeError:
+                js = "INVALID"
+                bad += 1
+        if bom:
+            bad += 1
+        lines.append(
+            f"{path}: bytes={len(raw)} bom={'true' if bom else 'false'} "
+            f"nl={nl} json={js} sha256={sha256_hex(raw)[:12]}"
+        )
+    return "\n".join(lines), bad
+
+
+def _elide_line(line):
+    if len(line) > 200:
+        return line[:200] + f"...[+{len(line) - 200} chars]"
+    return line
+
+
+def core_read(path, head=None, tail=None, lines=None, full=False, meta=None):
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    text, _enc = decode_clean(raw, path)
+    ls = text.splitlines()
+    if meta is not None:
+        meta["sha256"] = sha256_hex(raw)
+        meta["raw_len"] = len(raw)
+        meta["line_count"] = len(ls)
+    if lines:
+        a, _, b = str(lines).partition("-")
+        start = max(1, int(a)) if a.strip() else 1
+        end = int(b) if b.strip() else len(ls)
+        ls = ls[start - 1:end]
+    elif head is not None:
+        ls = ls[:int(head)]
+    elif tail is not None:
+        n = int(tail)
+        ls = ls[-n:] if n > 0 else []
+    if not full:
+        ls = [_elide_line(line) for line in ls]
+    return "\n".join(ls) + ("\n" if ls else "")
+
+
+def _grep_scan(args):
+    path, rx, max_hits = args
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return [], []
+    enc = sniff_encoding(raw)
+    if enc == "utf-8":
+        if b"\x00" in raw[:8192]:
+            return [], [path]
+        try:
+            text, _ = decode_raw(raw, enc)
+        except UnicodeDecodeError:
+            return [], [path]
+    elif enc == "latin-1":
+        text, _ = decode_raw(raw, enc)
+    else:
+        try:
+            text, _ = decode_raw(raw, enc)
+        except UnicodeDecodeError:
+            return [], [path]
+        if "\x00" in text:
+            return [], [path]
+    hits = []
+    for i, line in enumerate(text.splitlines(), 1):
+        if rx.search(line):
+            hits.append((path, i, line))
+            if len(hits) >= max_hits:
+                break
+    return hits, []
+
+
+def _translate_re_backrefs(pattern):
+    # Python re has \1..\9 but no \k<name> / \k'name' spellings; translate
+    # those to (?P=name) outside character classes. Escaped pairs (including
+    # a literal backslash) pass through untouched.
+    out = []
+    i = 0
+    n = len(pattern)
+    in_class = False
+    while i < n:
+        c = pattern[i]
+        if c == "\\" and i + 1 < n:
+            nxt = pattern[i + 1]
+            if not in_class and nxt == "k" and i + 2 < n and pattern[i + 2] in "<'":
+                close = ">" if pattern[i + 2] == "<" else "'"
+                j = pattern.find(close, i + 3)
+                if j != -1:
+                    name = pattern[i + 3:j]
+                    if name.isidentifier():
+                        out.append(f"(?P={name})")
+                        i = j + 1
+                        continue
+            out.append(pattern[i:i + 2])
+            i += 2
+            continue
+        if c == "[" and not in_class:
+            in_class = True
+        elif c == "]" and in_class:
+            in_class = False
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def core_grep(pattern, files, ignore_case=False, max_matches=200, full=False):
+    import re
+
+    rx = re.compile(_translate_re_backrefs(str(pattern)), re.IGNORECASE if ignore_case else 0)
+    max_matches = int(max_matches)
+    cap = max_matches if max_matches > 0 else None
+    per_file = (cap + 1) if cap is not None else float("inf")
+    jobs = [(p, rx, per_file) for p in files]
+    skipped = []
+    if len(files) >= 4:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            results = list(ex.map(_grep_scan, jobs))
+    else:
+        results = [_grep_scan(j) for j in jobs]
+    out = []
+    truncated = False
+    for hits, skip in results:
+        skipped.extend(skip)
+        for p, i, line in hits:
+            if cap is not None and len(out) >= cap:
+                truncated = True
+                continue
+            content = line if full else _elide_line(line)
+            out.append(f"{p}:{i}:{content}")
+    return "\n".join(out), len(out), skipped, truncated
+
+
+def core_hash(files):
+    lines = []
+    for path in files:
+        with open(path, "rb") as fh:
+            lines.append(f"{sha256_hex(fh.read())}  {path}")
+    return "\n".join(lines)
+
+
+def core_run(op):
+    import subprocess
+
+    timeout = op.get("timeout", 120)
+    try:
+        timeout = int(timeout) if timeout is not None else 120
+    except (TypeError, ValueError):
+        timeout = 120
+    argv = op.get("argv")
+    if argv:
+        cmd = list(argv)
+        shell = False
+    elif op.get("cmd") is not None or op.get("command") is not None:
+        cmd_str = op.get("cmd") if op.get("cmd") is not None else op.get("command")
+        if os.name == "nt":
+            cmd = ["powershell", "-NoProfile", "-Command", str(cmd_str)]
+            shell = False
+        else:
+            cmd = str(cmd_str)
+            shell = True
+    else:
+        raise OpError("run: needs argv or cmd")
+    # never inherit our stdin: in serve mode it is the control channel
+    has_input = "input" in op and op.get("input") is not None
+    input_data = op.get("input") if has_input else None
+    if input_data is not None and not isinstance(input_data, str):
+        input_data = str(input_data)
+    r = subprocess.run(
+        cmd,
+        shell=shell,
+        cwd=op.get("cwd"),
+        capture_output=True,
+        stdin=subprocess.DEVNULL if input_data is None else None,
+        input=input_data,
+        text=True,
+        timeout=timeout,
+        encoding="utf-8",
+        errors="replace",
+    )
+    out = r.stdout or ""
+    if r.stderr:
+        out += ("[stderr]\n" + r.stderr) if out else r.stderr
+    if len(out) > 8000:
+        out = out[:8000] + "\n...[truncated]"
+    if r.returncode != 0:
+        raise OpError(f"exit {r.returncode}: {out.strip()}")
+    return out if out.strip() else "exit 0 (no output)"
+
+
+def op_hash_prefix(op):
+    for k in ("hash", "expect_hash", "expected_hash", "hash_prefix"):
+        v = op.get(k)
+        if v:
+            return str(v)
+    return None
+
+
+def op_path(op):
+    for k in ("path", "file"):
+        v = op.get(k)
+        if v is not None and str(v) != "":
+            return str(v)
+    return None
+
+
+def state_for(path, cache):
+    key = os.path.abspath(path)
+    if key in cache:
+        return cache[key]
+    if os.path.exists(path):
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        text, enc = decode_clean(raw, path)
+        st = {
+            "path": path,
+            "existed": True,
+            "inmem": True,
+            "original_text": text,
+            "original_raw": raw,
+            "current": text,
+            "enc": enc,
+            "backup": True,
+            "sync": True,
+        }
+    else:
+        st = {
+            "path": path,
+            "existed": False,
+            "inmem": False,
+            "original_text": "",
+            "original_raw": None,
+            "current": "",
+            "enc": "utf-8",
+            "backup": True,
+            "sync": True,
+        }
+    cache[key] = st
+    return st
+
+
+def check_op_hash(state, op):
+    prefix = op_hash_prefix(op)
+    if not prefix:
+        return
+    want = prefix.lower()
+    candidates = []
+    if state["original_raw"] is not None:
+        candidates.append(sha256_hex(state["original_raw"]))
+    if state["inmem"]:
+        candidates.append(sha256_hex(encode_text(state["current"], state.get("enc", "utf-8"))))
+    if not candidates:
+        raise OpError(f"{state['path']}: hash guard failed (file does not exist, expected prefix {prefix})")
+    if not any(c.startswith(want) for c in candidates):
+        raise OpError(
+            f"{state['path']}: hash guard failed (expected prefix {prefix}, "
+            f"actual {candidates[0][:12]})"
+        )
+
+
+def _op_text(op):
+    if "text" in op and op["text"] is not None:
+        t = op["text"]
+    elif op.get("from"):
+        return frag_text(str(op["from"]))
+    elif op.get("from_file"):
+        return frag_text(str(op["from_file"]))
+    else:
+        raise OpError("missing text")
+    if isinstance(t, bytes):
+        decoded, _enc = decode_strict(t, "text")
+        return decoded
+    if not isinstance(t, str):
+        raise OpError("text must be a string")
+    return t
+
+
+def _split_lines_keep(text):
+    lines = []
+    i = 0
+    while i < len(text):
+        j = text.find("\n", i)
+        if j == -1:
+            lines.append(text[i:])
+            break
+        lines.append(text[i:j + 1])
+        i = j + 1
+    return lines
+
+
+def _line_parts(line):
+    if line.endswith("\r\n"):
+        return line[:-2], "\r\n"
+    if line.endswith("\n"):
+        return line[:-1], "\n"
+    return line, ""
+
+
+def _toml_split_dotted(s):
+    parts = []
+    cur = []
+    in_b = in_l = False
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if in_b:
+            cur.append(c)
+            if c == "\\" and i + 1 < len(s):
+                cur.append(s[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                in_b = False
+        elif in_l:
+            cur.append(c)
+            if c == "'":
+                in_l = False
+        elif c == '"':
+            in_b = True
+            cur.append(c)
+        elif c == "'":
+            in_l = True
+            cur.append(c)
+        elif c == ".":
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(c)
+        i += 1
+    parts.append("".join(cur).strip())
+    return parts
+
+
+def _toml_unquote(seg):
+    seg = seg.strip()
+    if len(seg) >= 2 and seg[0] == '"' and seg[-1] == '"':
+        import json
+
+        try:
+            return json.loads(seg)
+        except Exception:
+            return seg[1:-1]
+    if len(seg) >= 2 and seg[0] == "'" and seg[-1] == "'":
+        return seg[1:-1]
+    return seg
+
+
+def _toml_segments(s):
+    return [_toml_unquote(p) for p in _toml_split_dotted(str(s))]
+
+
+def _toml_render_key(seg):
+    import re
+
+    if re.fullmatch(r"[A-Za-z0-9_-]+", str(seg)):
+        return str(seg)
+    import json
+
+    return json.dumps(str(seg), ensure_ascii=False)
+
+
+def _toml_render_section(segs):
+    return ".".join(_toml_render_key(s) for s in segs)
+
+
+def _toml_serialize(val):
+    if val is None:
+        raise OpError("null has no TOML representation")
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        return repr(val)
+    if isinstance(val, str):
+        import json
+
+        return json.dumps(val, ensure_ascii=False)
+    if isinstance(val, (list, tuple)):
+        return "[" + ", ".join(_toml_serialize(v) for v in val) + "]"
+    if isinstance(val, dict):
+        inner = ", ".join(f"{_toml_render_key(k)} = {_toml_serialize(v)}" for k, v in val.items())
+        return "{" + inner + "}"
+    raise OpError(f"toml-set: unsupported value type {type(val).__name__}")
+
+
+def _toml_parse_key_at(core, pos):
+    import json
+    import re
+
+    segs = []
+    n = len(core)
+    while True:
+        while pos < n and core[pos] in " \t":
+            pos += 1
+        if pos >= n:
+            return None
+        if core[pos] == '"':
+            j = pos + 1
+            while j < n:
+                if core[j] == "\\":
+                    j += 2
+                    continue
+                if core[j] == '"':
+                    break
+                j += 1
+            if j >= n:
+                return None
+            try:
+                segs.append(json.loads(core[pos:j + 1]))
+            except Exception:
+                segs.append(core[pos + 1:j])
+            pos = j + 1
+        elif core[pos] == "'":
+            j = core.find("'", pos + 1)
+            if j == -1:
+                return None
+            segs.append(core[pos + 1:j])
+            pos = j + 1
+        else:
+            m = re.match(r"[A-Za-z0-9_-]+", core[pos:])
+            if not m:
+                return None
+            segs.append(m.group(0))
+            pos += m.end()
+        while pos < n and core[pos] in " \t":
+            pos += 1
+        if pos < n and core[pos] == ".":
+            pos += 1
+            continue
+        break
+    return segs, pos
+
+
+def _toml_value_end(core, start):
+    i = start
+    n = len(core)
+    in_str = None
+    while i < n:
+        c = core[i]
+        if in_str == '"':
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                in_str = None
+            i += 1
+            continue
+        if in_str == "'":
+            if c == "'":
+                in_str = None
+            i += 1
+            continue
+        if c in "\"'":
+            in_str = c
+        elif c == "#":
+            break
+        i += 1
+    end = i
+    while end > start and core[end - 1] in " \t":
+        end -= 1
+    return end
+
+
+def apply_toml_set(text, key, value, type_name):
+    import re
+
+    val = parse_value(value, type_name)
+    serialized = _toml_serialize(val)
+    if key is None or str(key) == "":
+        raise OpError("toml-set needs key")
+    key_segs = _toml_segments(str(key))
+    if not key_segs or any(s == "" for s in key_segs):
+        raise OpError(f"toml-set: invalid key {key!r}")
+    target_section = key_segs[:-1]
+    final_key = key_segs[-1]
+    nl = dominant_nl(text) if text else "\n"
+    lines = _split_lines_keep(text)
+    cores = []
+    endings = []
+    for ln in lines:
+        c, e = _line_parts(ln)
+        cores.append(c)
+        endings.append(e)
+    headers = []
+    infos = [None] * len(lines)
+    cur_section = []
+    for idx, core in enumerate(cores):
+        stripped = core.strip()
+        if stripped == "" or stripped.startswith("#"):
+            continue
+        lstripped = core.lstrip(" \t")
+        if lstripped.startswith("[["):
+            close = lstripped.find("]]")
+            if close != -1:
+                rest = lstripped[close + 2:].strip()
+                if rest == "" or rest.startswith("#"):
+                    segs = _toml_segments(lstripped[2:close])
+                    headers.append((idx, segs, True))
+                    cur_section = segs
+                    continue
+        elif lstripped.startswith("["):
+            close = lstripped.find("]")
+            if close != -1:
+                rest = lstripped[close + 1:].strip()
+                if rest == "" or rest.startswith("#"):
+                    segs = _toml_segments(lstripped[1:close])
+                    headers.append((idx, segs, False))
+                    cur_section = segs
+                    continue
+        pos = len(core) - len(core.lstrip(" \t"))
+        parsed = _toml_parse_key_at(core, pos)
+        if parsed is not None:
+            ksegs, kend = parsed
+            p = kend
+            while p < len(core) and core[p] in " \t":
+                p += 1
+            if p < len(core) and core[p] == "=":
+                infos[idx] = (list(cur_section), ksegs, p)
+    if target_section:
+        for _idx, segs, is_array in headers:
+            if is_array and segs == target_section:
+                raise OpError(
+                    f"toml-set: array table [[{_toml_render_section(target_section)}]] target is unsupported"
+                )
+    for idx, info in enumerate(infos):
+        if info is not None and info[0] + info[1] == key_segs:
+            core = cores[idx]
+            eq = info[2]
+            vstart = eq + 1
+            while vstart < len(core) and core[vstart] in " \t":
+                vstart += 1
+            vend = _toml_value_end(core, vstart)
+            lines[idx] = core[:vstart] + serialized + core[vend:] + endings[idx]
+            return "".join(lines)
+    insert_line = f"{_toml_render_key(final_key)} = {serialized}"
+    if target_section:
+        found_idx = None
+        for hidx, segs, is_array in headers:
+            if not is_array and segs == target_section:
+                found_idx = hidx
+                break
+        if found_idx is None:
+            prefix = "".join(lines)
+            if prefix and not prefix.endswith("\n"):
+                prefix += nl
+            return prefix + f"[{_toml_render_section(target_section)}]{nl}{insert_line}{nl}"
+        boundary = len(lines)
+        for hidx, _segs, _arr in headers:
+            if hidx > found_idx:
+                boundary = hidx
+                break
+    else:
+        boundary = headers[0][0] if headers else len(lines)
+    if boundary > 0 and lines[boundary - 1] and not lines[boundary - 1].endswith("\n"):
+        lines[boundary - 1] += nl
+    lines.insert(boundary, insert_line + nl)
+    return "".join(lines)
+
+
+def _env_serialize(val):
+    if isinstance(val, bool):
+        s = "true" if val else "false"
+    elif val is None:
+        s = "null"
+    elif isinstance(val, int):
+        s = str(val)
+    elif isinstance(val, float):
+        s = repr(val)
+    elif isinstance(val, str):
+        s = val
+    else:
+        s = str(val)
+    if "\n" in s or "\r" in s:
+        raise OpError("env-set: newline in value is not supported")
+    if any(ch.isspace() for ch in s) or "#" in s or '"' in s:
+        return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return s
+
+
+def _env_value_end(core, start):
+    rest = core[start:]
+    if rest.startswith('"'):
+        i = 1
+        while i < len(rest):
+            if rest[i] == "\\":
+                i += 2
+                continue
+            if rest[i] == '"':
+                return start + i + 1
+            i += 1
+        return len(core)
+    if rest.startswith("'"):
+        j = rest.find("'", 1)
+        return len(core) if j == -1 else start + j + 1
+    i = 0
+    while i < len(rest):
+        if rest[i] == "#" and i > 0 and rest[i - 1] in " \t":
+            end = start + i
+            while end > start and core[end - 1] in " \t":
+                end -= 1
+            return end
+        i += 1
+    return len(core)
+
+
+def apply_env_set(text, key, value, type_name):
+    import re
+
+    key_str = str(key) if key is not None else ""
+    if "." in key_str:
+        raise OpError("env-set: key must be a variable name without dots")
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key_str):
+        raise OpError(f"env-set: invalid variable name {key_str!r}")
+    val = parse_value(value, type_name)
+    serialized = _env_serialize(val)
+    nl = dominant_nl(text) if text else "\n"
+    lines = _split_lines_keep(text)
+    pat = re.compile(r"^(\s*(?:export[ \t]+)?" + re.escape(key_str) + r"[ \t]*=)(.*)$")
+    for idx, line in enumerate(lines):
+        core, ending = _line_parts(line)
+        m = pat.match(core)
+        if not m:
+            continue
+        vstart = len(m.group(1))
+        while vstart < len(core) and core[vstart] in " \t":
+            vstart += 1
+        vend = _env_value_end(core, vstart)
+        lines[idx] = core[:vstart] + serialized + core[vend:] + ending
+        return "".join(lines)
+    prefix = "".join(lines)
+    if prefix and not prefix.endswith("\n"):
+        prefix += nl
+    return prefix + f"{key_str}={serialized}{nl}"
+
+
+def apply_op_to_state(state, op, cache=None, actions=None):
+    """Apply one write op in memory. Returns replacement count or None."""
+    kind = op.get("op") or op.get("kind")
+    if kind == "set":
+        kind = "json-set"
+    if state.get("deleted") or state.get("renamed_away"):
+        raise OpError(f"{state['path']}: file was deleted or renamed earlier in this batch")
+    if kind == "delete":
+        path = state["path"]
+        if os.path.isdir(path) and not os.path.islink(path):
+            raise OpError(f"{path}: is a directory")
+        if not state["inmem"]:
+            raise OpError(f"{path}: file does not exist")
+        check_op_hash(state, op)
+        backup_val = op.get("backup") is not False and not op.get("no_backup")
+        state["delete_backup"] = backup_val
+        if op.get("backup") is False:
+            state["backup"] = False
+        if op.get("sync") is False:
+            state["sync"] = False
+        snapshot = state["current"]
+        state["deleted"] = True
+        state["tombstone"] = True
+        if actions is not None:
+            actions.append(
+                {
+                    "type": "delete",
+                    "path": path,
+                    "backup": backup_val,
+                    "state": state,
+                    "snapshot_text": snapshot,
+                }
+            )
+        return None
+    if kind == "rename":
+        path = state["path"]
+        if os.path.isdir(path) and not os.path.islink(path):
+            raise OpError(f"{path}: is a directory")
+        if not state["inmem"]:
+            raise OpError(f"{path}: file does not exist")
+        dest_raw = op.get("to") or op.get("dest") or op.get("new_path") or op.get("destination")
+        if dest_raw is None or str(dest_raw) == "":
+            raise OpError(f"{path}: rename needs to")
+        dest = str(dest_raw)
+        check_op_hash(state, op)
+        if os.path.abspath(dest) == os.path.abspath(path):
+            raise OpError(f"{dest}: rename destination exists (same as source)")
+        if cache is None:
+            cache = {os.path.abspath(path): state}
+        dest_state = state_for(dest, cache)
+        revived = bool(dest_state.get("deleted") or dest_state.get("renamed_away"))
+        if not revived and (dest_state["inmem"] or dest_state["existed"] or os.path.lexists(dest)):
+            raise OpError(f"{dest}: rename destination exists")
+        snapshot = state["current"]
+        dest_state["deleted"] = False
+        dest_state["renamed_away"] = False
+        dest_state["tombstone"] = False
+        dest_state["current"] = snapshot
+        dest_state["inmem"] = True
+        dest_state["enc"] = state.get("enc", "utf-8")
+        dest_state["renamed_from"] = path
+        dest_state["rename_snapshot"] = snapshot
+        dest_state["revived"] = revived
+        dest_state["backup"] = state.get("backup", True)
+        state["renamed_away"] = True
+        state["tombstone"] = True
+        if actions is not None:
+            actions.append(
+                {
+                    "type": "rename",
+                    "from": path,
+                    "to": dest,
+                    "src_state": state,
+                    "dst_state": dest_state,
+                    "snapshot_text": snapshot,
+                }
+            )
+        return None
+    if kind not in WRITE_OPS:
+        raise OpError(f"unknown op {kind!r}")
+    if op.get("backup") is False:
+        state["backup"] = False
+    if op.get("sync") is False:
+        state["sync"] = False
+    path = state["path"]
+    check_op_hash(state, op)
+    nl = dominant_nl(state["current"]) if state["current"] else "\n"
+    found = None
+    if kind == "write":
+        text = _op_text(op)
+        cur = to_file_nl(text.lstrip("\ufeff") if text.startswith("\ufeff") else text, nl)
+        state["current"] = cur
+        state["inmem"] = True
+    elif kind == "append":
+        frag = _op_text(op)
+        if frag.startswith("\ufeff"):
+            frag = frag[1:]
+        state["current"] = state["current"] + to_file_nl(frag, nl)
+        state["inmem"] = True
+    elif kind == "replace":
+        if not state["inmem"]:
+            raise OpError(f"{path}: file does not exist")
+        old = op.get("old")
+        new = op.get("new")
+        if old is None and op.get("old_file"):
+            old = frag_text(str(op["old_file"]))
+        if new is None and op.get("new_file"):
+            new = frag_text(str(op["new_file"]))
+        if old is None or new is None:
+            raise OpError(f"{path}: replace needs old and new")
+        if not isinstance(old, str):
+            old = str(old)
+        if not isinstance(new, str):
+            new = str(new)
+        try:
+            cur, found = apply_replace(state["current"], old, new, parse_count(op.get("count", "1")), nl)
+        except OpError as e:
+            raise OpError(f"{path}: {e}")
+        state["current"] = cur
+    elif kind == "json-set":
+        if not state["inmem"]:
+            raise OpError(f"{path}: file does not exist")
+        if op.get("key") is None:
+            raise OpError(f"{path}: json-set needs key")
+        try:
+            state["current"] = apply_json_set(
+                state["current"], op["key"], op.get("value"), op.get("type", "auto")
+            )
+        except OpError as e:
+            raise OpError(f"{path}: {e}")
+    elif kind == "toml-set":
+        if not state["inmem"]:
+            raise OpError(f"{path}: file does not exist")
+        if op.get("key") is None:
+            raise OpError(f"{path}: toml-set needs key")
+        try:
+            state["current"] = apply_toml_set(
+                state["current"], op["key"], op.get("value"), op.get("type", "auto")
+            )
+        except OpError as e:
+            raise OpError(f"{path}: {e}")
+    elif kind == "env-set":
+        if not state["inmem"]:
+            raise OpError(f"{path}: file does not exist")
+        if op.get("key") is None:
+            raise OpError(f"{path}: env-set needs key")
+        try:
+            state["current"] = apply_env_set(
+                state["current"], op["key"], op.get("value"), op.get("type", "auto")
+            )
+        except OpError as e:
+            raise OpError(f"{path}: {e}")
+    check_json(path, state["current"])
+    if state.get("enc", "utf-8") == "latin-1":
+        encode_text(state["current"], "latin-1")
+    return found
+
+
+def normalize_op(op):
+    op = dict(op)
+    p = op_path(op)
+    if p is not None:
+        op["file"] = p
+    h = op_hash_prefix(op)
+    if h:
+        op["expect_hash"] = h
+    return op
+
+
+def _execute_events(actions):
+    """Run delete/rename filesystem effects in recorded op order."""
+    for ev in actions:
+        if ev["type"] == "delete":
+            p = ev["path"]
+            if not os.path.lexists(p):
+                continue
+            if ev["backup"]:
+                os.replace(p, p + ".pre-edit.bak")
+            else:
+                os.unlink(p)
+        elif ev["type"] == "rename":
+            src = ev["from"]
+            dst = ev["to"]
+            parent = os.path.dirname(dst)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            src_state = ev["src_state"]
+            need_write = (not os.path.lexists(src)) or ev["snapshot_text"] != src_state.get(
+                "original_text", ""
+            )
+            if need_write:
+                write_atomic(
+                    src,
+                    ev["snapshot_text"],
+                    backup=src_state.get("backup", True),
+                    sync=src_state.get("sync", True),
+                    enc=src_state.get("enc", "utf-8"),
+                )
+            os.replace(src, dst)
+
+
+def core_file_op(op):
+    op = normalize_op(op)
+    kind = "json-set" if op.get("op") == "set" else op.get("op")
+    op["op"] = kind
+    path = op.get("file")
+    if not path and kind == "rename":
+        path = op.get("from")
+        if path:
+            op["path"] = path
+            op["file"] = path
+    if not path:
+        raise OpError(f"{kind}: missing file/path")
+    cache = {}
+    state = state_for(path, cache)
+    if kind in ("delete", "rename"):
+        actions = []
+        apply_op_to_state(state, op, cache=cache, actions=actions)
+        _execute_events(actions)
+        if kind == "delete":
+            suffix = " (backup at " + path + ".pre-edit.bak)" if state.get("delete_backup") else ""
+            return f"deleted {path}{suffix}"
+        dest = op.get("to") or op.get("dest") or op.get("new_path") or op.get("destination")
+        return f"renamed {path} -> {dest}"
+    # backup/sync defaults: absent means true (see apply_op_to_state)
+    found = apply_op_to_state(state, op)
+    write_atomic(path, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"))
+    if kind == "write":
+        return f"written {path} ({len(encode_text(state['current'], state.get('enc', 'utf-8')))} bytes)"
+    if kind == "append":
+        return f"appended {path}"
+    if kind == "replace":
+        return f"{found} replacement(s) in {path}"
+    return f"set {op.get('key')} in {path}"
+
+
+def op_files(op):
+    files = op.get("files")
+    if files is None:
+        f = op_path(op)
+        if f is not None:
+            files = [f]
+        else:
+            files = []
+    if isinstance(files, str):
+        files = [files]
+    return list(files)
+
+
+_SERVE_READ_CACHE = {}
+_SERVE_READ_LOCK = None
+
+
+def _serve_read_lock():
+    global _SERVE_READ_LOCK
+    if _SERVE_READ_LOCK is None:
+        import threading
+
+        _SERVE_READ_LOCK = threading.Lock()
+    return _SERVE_READ_LOCK
+
+
+def _serve_read(op):
+    p = op_path(op)
+    if not p:
+        raise OpError("read: missing file/path")
+    head = op.get("head")
+    tail = op.get("tail")
+    lines = op.get("lines")
+    full = bool(op.get("full", False))
+    key = (p, repr(head), repr(tail), repr(lines), full)
+    lock = _serve_read_lock()
+    if not full:
+        with lock:
+            entry = _SERVE_READ_CACHE.get(key)
+        if entry is not None:
+            with open(p, "rb") as fh:
+                raw = fh.read()
+            if sha256_hex(raw) == entry["sha256"]:
+                return (
+                    f"UNCHANGED sha256:{entry['sha256'][:12]} "
+                    f"bytes:{len(raw)} lines:{entry['line_count']}"
+                )
+    meta = {}
+    out = core_read(p, head, tail, lines, full=full, meta=meta)
+    entry = {
+        "sha256": meta.get("sha256"),
+        "out": out,
+        "line_count": meta.get("line_count", 0),
+    }
+    with lock:
+        if key in _SERVE_READ_CACHE:
+            del _SERVE_READ_CACHE[key]
+        _SERVE_READ_CACHE[key] = entry
+        while len(_SERVE_READ_CACHE) > 64:
+            _SERVE_READ_CACHE.pop(next(iter(_SERVE_READ_CACHE)))
+    return out
+
+
+def execute_op(op, _serve=False):
+    kind = op.get("op") or op.get("kind")
+    if kind == "set":
+        kind = "json-set"
+    if kind == "ping":
+        return "pong"
+    if kind == "echo":
+        if "text" in op and op["text"] is not None:
+            return str(op["text"])
+        if "echo" in op:
+            return str(op["echo"])
+        return str(op.get("message", ""))
+    if kind in ("delete", "rename"):
+        return core_file_op(op)
+    if kind in WRITE_OPS:
+        return core_file_op(op)
+    if kind == "read":
+        if _serve:
+            return _serve_read(op)
+        p = op_path(op)
+        if not p:
+            raise OpError("read: missing file/path")
+        return core_read(p, op.get("head"), op.get("tail"), op.get("lines"), full=bool(op.get("full", False)))
+    if kind == "grep":
+        ignore = bool(op.get("ignore_case") or op.get("i") or op.get("case_insensitive"))
+        maxm = op.get("max", op.get("max_matches", 200))
+        out, count, _, truncated = core_grep(
+            op.get("pattern", ""), op_files(op), ignore, maxm, full=bool(op.get("full", False))
+        )
+        if truncated and out:
+            cap_n = int(maxm)
+            out = out + f"\n# capped at {cap_n} matches (max=0 for all)"
+        return out if out else "0 matches"
+    if kind == "hash":
+        return core_hash(op_files(op))
+    if kind == "check":
+        text, bad = core_check(op_files(op))
+        if bad:
+            raise OpError(text)
+        return text
+    if kind == "run":
+        return core_run(op)
+    raise OpError(f"unknown op {kind!r}")
+
+
+_NO_NL_MARKER = "\\ No newline at end of file"
+
+
+def _fmt_range(start, stop):
+    beginning = start + 1
+    length = stop - start
+    if length == 1:
+        return str(beginning)
+    if length == 0:
+        beginning -= 1
+    return f"{beginning},{length}"
+
+
+def _diff_content(prefix, content, full):
+    if not full and len(content) > 200:
+        content = content[:200] + f"...[+{len(content) - 200} chars]"
+    return prefix + content
+
+
+def unified_diff(path, old, new, full=False):
+    if old == new:
+        return ""
+    import difflib
+
+    # Every diff line is terminated with the file's dominant newline (LF for
+    # new files) so CRLF diffs stay git-apply clean. Lines carry a trailing
+    # -newline flag so a missing final newline yields git's marker line.
+    nl = dominant_nl(old) if old else "\n"
+    old_lines = old.splitlines()
+    new_lines = new.splitlines()
+    old_has_nl = (not old) or old.endswith("\n")
+    new_has_nl = (not new) or new.endswith("\n")
+
+    def _items(lines, has_nl):
+        items = [(line, True) for line in lines]
+        if items and not has_nl:
+            items[-1] = (lines[-1], False)
+        return items
+
+    matcher = difflib.SequenceMatcher(
+        None, _items(old_lines, old_has_nl), _items(new_lines, new_has_nl)
+    )
+    out = [f"--- {path}", f"+++ {path}"]
+    lf_terminated = set()
+
+    def _add(text, no_nl_content=False):
+        if no_nl_content:
+            # The patch-stream terminator after a no-newline final content
+            # line must be a bare LF: a CRLF there would put a stray \r
+            # into the content git reads and the hunk would not apply.
+            lf_terminated.add(len(out))
+        out.append(text)
+
+    for group in matcher.get_grouped_opcodes(3):
+        first, last = group[0], group[-1]
+        out.append(f"@@ -{_fmt_range(first[1], last[2])} +{_fmt_range(first[3], last[4])} @@")
+        for tag, i1, i2, j1, j2 in group:
+            if tag == "equal":
+                for off, i in enumerate(range(i1, i2)):
+                    j = j1 + off
+                    at_eof_no_nl = (
+                        i == len(old_lines) - 1
+                        and j == len(new_lines) - 1
+                        and not old_has_nl
+                        and not new_has_nl
+                    )
+                    _add(_diff_content(" ", old_lines[i], full), no_nl_content=at_eof_no_nl)
+                    if at_eof_no_nl:
+                        out.append(_NO_NL_MARKER)
+            if tag in ("replace", "delete"):
+                for i in range(i1, i2):
+                    at_eof_no_nl = i == len(old_lines) - 1 and not old_has_nl
+                    _add(_diff_content("-", old_lines[i], full), no_nl_content=at_eof_no_nl)
+                    if at_eof_no_nl:
+                        out.append(_NO_NL_MARKER)
+            if tag in ("replace", "insert"):
+                for j in range(j1, j2):
+                    at_eof_no_nl = j == len(new_lines) - 1 and not new_has_nl
+                    _add(_diff_content("+", new_lines[j], full), no_nl_content=at_eof_no_nl)
+                    if at_eof_no_nl:
+                        out.append(_NO_NL_MARKER)
+    if not out:
+        return ""
+    return "".join(
+        line + ("\n" if idx in lf_terminated else nl) for idx, line in enumerate(out)
+    )
+
+
+def _join_diff(out, nl, lf_terminated):
+    return "".join(
+        line + ("\n" if idx in lf_terminated else nl) for idx, line in enumerate(out)
+    )
+
+
+def _deletion_diff(path, text, full=False):
+    nl = dominant_nl(text) if text else "\n"
+    lines = text.splitlines()
+    if lines:
+        out = [f"--- a/{path}", "+++ /dev/null", f"@@ -1,{len(lines)} +0,0 @@"]
+    else:
+        out = [f"--- a/{path}", "+++ /dev/null", "@@ -0,0 +0,0 @@"]
+    for line in lines:
+        out.append(_diff_content("-", line, full))
+    lf_terminated = set()
+    if lines and not text.endswith("\n"):
+        lf_terminated.add(len(out) - 1)
+        out.append(_NO_NL_MARKER)
+    return _join_diff(out, nl, lf_terminated)
+
+
+def _creation_diff(path, text, full=False):
+    nl = dominant_nl(text) if text else "\n"
+    lines = text.splitlines()
+    if lines:
+        out = ["--- /dev/null", f"+++ b/{path}", f"@@ -0,0 +1,{len(lines)} @@"]
+    else:
+        out = ["--- /dev/null", f"+++ b/{path}", "@@ -0,0 +0,0 @@"]
+    for line in lines:
+        out.append(_diff_content("+", line, full))
+    lf_terminated = set()
+    if lines and not text.endswith("\n"):
+        lf_terminated.add(len(out) - 1)
+        out.append(_NO_NL_MARKER)
+    return _join_diff(out, nl, lf_terminated)
+
+
+def op_batch(args):
+    import json
+
+    try:
+        if getattr(args, "ops", None) == "-":
+            raw_text = decode_strict(sys.stdin.buffer.read(), "batch payload")[0]
+        elif getattr(args, "ops", None):
+            raw_text = frag_text(args.ops)
+        else:
+            return fail("batch needs --ops FILE-or-dash")
+        payload = json.loads(raw_text)
+    except Exception as e:
+        return fail(f"batch: cannot load payload: {e}")
+    mode = "sequential"
+    dry_run = bool(getattr(args, "dry_run", False))
+    if isinstance(payload, dict):
+        ops = payload.get("ops")
+        mode = str(payload.get("mode") or "sequential")
+        if payload.get("dry_run"):
+            dry_run = True
+        if payload.get("dry-run"):
+            dry_run = True
+    elif isinstance(payload, list):
+        ops = payload
+        mode = str(getattr(args, "mode", None) or "sequential")
+    else:
+        return fail("batch: payload must be an object {mode,dry_run,ops} or a list of ops")
+    full_diff = bool(getattr(args, "full", False)) or (
+        isinstance(payload, dict) and bool(payload.get("full"))
+    )
+    if not isinstance(ops, list):
+        return fail("batch: ops must be a list")
+    diff_enabled = not getattr(args, "no_diff", False) and not (
+        isinstance(payload, dict) and payload.get("diff") is False
+    )
+    # validate EVERY op in memory first; write nothing on any failure
+    cache = {}
+    order = []
+    actions = []
+    for i, op in enumerate(ops):
+        label = f"op {i} (index {i})"
+        if not isinstance(op, dict):
+            return fail(f"batch {label} failed: op must be an object; nothing written")
+        op = dict(op)
+        if op.get("op") == "set":
+            op["op"] = "json-set"
+        path = op_path(op)
+        if path is None and (op.get("op") or op.get("kind")) == "rename":
+            path = op.get("from")
+        if path is None:
+            path = getattr(args, "file", None)
+        if path is None:
+            return fail(f"batch {label} failed: missing path/file; nothing written")
+        if getattr(args, "no_backup", False) and "backup" not in op:
+            op["backup"] = False
+        if getattr(args, "no_fsync", False) and "sync" not in op:
+            op["sync"] = False
+        if getattr(args, "hash_prefix", None) and not op_hash_prefix(op):
+            op["hash"] = args.hash_prefix
+        try:
+            state = state_for(path, cache)
+            if os.path.abspath(path) not in [os.path.abspath(s["path"]) for s in order]:
+                order.append(state)
+            apply_op_to_state(state, op, cache=cache, actions=actions)
+            if (op.get("op") or op.get("kind")) == "rename":
+                dest_raw = op.get("to") or op.get("dest") or op.get("new_path") or op.get("destination")
+                if dest_raw:
+                    dstate = cache.get(os.path.abspath(str(dest_raw)))
+                    if dstate is not None and dstate not in order:
+                        order.append(dstate)
+        except OpError as e:
+            return fail(f"batch {label} failed: {e}; nothing written")
+        except (KeyError, ValueError, TypeError, OSError, json.JSONDecodeError) as e:
+            return fail(f"batch {label} failed: {type(e).__name__}: {e}; nothing written")
+    diffs = []
+    if actions:
+        # NOTES: parallel mode with any delete/rename executes sequentially
+        # in op order (see execution below) so moves never race writes.
+        if diff_enabled:
+            for ev in actions:
+                if ev["type"] == "delete":
+                    st = ev["state"]
+                    if st.get("renamed_from"):
+                        content = ev["snapshot_text"]
+                    elif st["existed"]:
+                        content = st["original_text"]
+                    else:
+                        continue
+                    diffs.append(_deletion_diff(ev["path"], content, full=full_diff))
+                else:
+                    sst = ev["src_state"]
+                    dst_state = ev["dst_state"]
+                    if sst.get("renamed_from"):
+                        diffs.append(_deletion_diff(ev["from"], ev["snapshot_text"], full=full_diff))
+                    elif sst["existed"]:
+                        diffs.append(_deletion_diff(ev["from"], sst["original_text"], full=full_diff))
+                    diffs.append(_creation_diff(ev["to"], dst_state["current"], full=full_diff))
+        involved = {
+            id(s)
+            for s in order
+            if s.get("deleted")
+            or s.get("renamed_away")
+            or s.get("renamed_from")
+            or s.get("tombstone")
+            or s.get("revived")
+        }
+        for state in order:
+            if id(state) in involved or not state["inmem"]:
+                continue
+            if state["current"] != state["original_text"] or not state["existed"]:
+                if diff_enabled:
+                    diffs.append(
+                        unified_diff(state["path"], state["original_text"], state["current"], full=full_diff)
+                    )
+        if not dry_run:
+            try:
+                _execute_events(actions)
+                for st in order:
+                    if st.get("deleted") or st.get("renamed_away"):
+                        continue
+                    if not st["inmem"]:
+                        continue
+                    if st.get("renamed_from") and st["current"] == st.get("rename_snapshot"):
+                        continue
+                    if st["current"] != st["original_text"] or not st["existed"]:
+                        # A destination created by rename in this batch did
+                        # not exist before it: no backup, like a new file.
+                        dest_backup = st["backup"] and not (
+                            st.get("renamed_from") and not st.get("revived")
+                        )
+                        write_atomic(
+                            st["path"],
+                            st["current"],
+                            backup=dest_backup,
+                            sync=st["sync"],
+                            enc=st.get("enc", "utf-8"),
+                        )
+            except (OSError, OpError) as e:
+                return fail(f"batch: write failed: {e}")
+        _write_stdout("".join(diffs))
+        return 0
+    changed = []
+    for state in order:
+        if not state["inmem"]:
+            continue
+        if state["current"] != state["original_text"] or not state["existed"]:
+            changed.append(state)
+            if diff_enabled:
+                diffs.append(unified_diff(state["path"], state["original_text"], state["current"], full=full_diff))
+    if not dry_run and changed:
+        def _write_one(st):
+            write_atomic(st["path"], st["current"], backup=st["backup"], sync=st["sync"], enc=st.get("enc", "utf-8"))
+            return st["path"]
+
+        try:
+            if mode == "parallel" and len(changed) > 1:
+                from concurrent.futures import ThreadPoolExecutor
+
+                with ThreadPoolExecutor(max_workers=min(8, len(changed))) as ex:
+                    list(ex.map(_write_one, changed))
+            else:
+                for st in changed:
+                    _write_one(st)
+        except (OSError, OpError) as e:
+            return fail(f"batch: write failed: {e}")
+    _write_stdout("".join(diffs))
+    return 0
+
+
+def _source_text(args):
+    if getattr(args, "text", None) is not None:
+        return args.text
+    if getattr(args, "text_pos", None) is not None:
+        return args.text_pos
+    if getattr(args, "from_file", None):
+        return frag_text(args.from_file)
+    return None
+
+
+def _standalone_write_op(args, kind, text):
+    op = {
+        "op": kind,
+        "path": args.file,
+        "text": text,
+        "hash": getattr(args, "hash_prefix", None),
+        "backup": not getattr(args, "no_backup", False),
+        "sync": not getattr(args, "no_fsync", False),
+    }
+    cache = {}
+    state = state_for(args.file, cache)
+    found = apply_op_to_state(state, op)
+    return state, found
+
+
+def op_write(args):
+    text = _source_text(args)
+    if text is None:
+        return fail("write needs --from FILE or --text TEXT")
+    try:
+        state, _ = _standalone_write_op(args, "write", text)
+    except OpError as e:
+        return fail(f"{e}; file untouched")
+    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"))
+    _bom_note = "no BOM" if state.get("enc", "utf-8") == "utf-8" else "with BOM"
+    print(f"{args.file}: written ({len(encode_text(state['current'], state.get('enc', 'utf-8')))} bytes, {_bom_note})")
+    return 0
+
+
+def op_append(args):
+    text = _source_text(args)
+    if text is None:
+        return fail("append needs --from FILE or --text TEXT")
+    try:
+        state, _ = _standalone_write_op(args, "append", text)
+    except OpError as e:
+        return fail(f"{e}; file untouched")
+    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"))
+    print(f"{args.file}: appended {len(text.encode(ENC))} bytes")
+    return 0
+
+
+def op_replace(args):
+    old = getattr(args, "old", None)
+    new = getattr(args, "new", None)
+    extra = getattr(args, "old_new", None) or []
+    if old is None and len(extra) >= 1:
+        old = extra[0]
+    if new is None and len(extra) >= 2:
+        new = extra[1]
+    if old is None and getattr(args, "old_file", None):
+        old = frag_text(args.old_file)
+    if new is None and getattr(args, "new_file", None):
+        new = frag_text(args.new_file)
+    if old is None or new is None:
+        return fail("replace needs OLD NEW (or --old/--new)")
+    op = {
+        "op": "replace",
+        "path": args.file,
+        "old": old,
+        "new": new,
+        "count": getattr(args, "count", "1"),
+        "hash": getattr(args, "hash_prefix", None),
+        "backup": not getattr(args, "no_backup", False),
+        "sync": not getattr(args, "no_fsync", False),
+    }
+    try:
+        cache = {}
+        state = state_for(args.file, cache)
+        found = apply_op_to_state(state, op)
+    except OpError as e:
+        return fail(f"{e}; file untouched")
+    if getattr(args, "dry_run", False):
+        print(f"{args.file}: dry-run OK, {found} replacement(s) would apply")
+        return 0
+    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"))
+    print(f"{args.file}: {found} replacement(s) applied")
+    return 0
+
+
+def op_json_set(args):
+    op = {
+        "op": "json-set",
+        "path": args.file,
+        "key": args.key,
+        "value": args.value,
+        "type": getattr(args, "type_name", None) or getattr(args, "type", "auto"),
+        "hash": getattr(args, "hash_prefix", None),
+        "backup": not getattr(args, "no_backup", False),
+        "sync": not getattr(args, "no_fsync", False),
+    }
+    try:
+        cache = {}
+        state = state_for(args.file, cache)
+        apply_op_to_state(state, op)
+    except OpError as e:
+        return fail(f"{e}; file untouched")
+    if getattr(args, "dry_run", False):
+        print(f"{args.file}: dry-run OK, would set {args.key}")
+        return 0
+    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"))
+    print(f"{args.file}: set {args.key}")
+    return 0
+
+
+def _op_typed_set(args, kind):
+    op = {
+        "op": kind,
+        "path": args.file,
+        "key": args.key,
+        "value": args.value,
+        "type": getattr(args, "type_name", None) or getattr(args, "type", "auto"),
+        "hash": getattr(args, "hash_prefix", None),
+        "backup": not getattr(args, "no_backup", False),
+        "sync": not getattr(args, "no_fsync", False),
+    }
+    try:
+        cache = {}
+        state = state_for(args.file, cache)
+        apply_op_to_state(state, op)
+    except OpError as e:
+        return fail(f"{e}; file untouched")
+    if getattr(args, "dry_run", False):
+        print(f"{args.file}: dry-run OK, would set {args.key}")
+        return 0
+    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"))
+    print(f"{args.file}: set {args.key}")
+    return 0
+
+
+def op_toml_set(args):
+    return _op_typed_set(args, "toml-set")
+
+
+def op_env_set(args):
+    return _op_typed_set(args, "env-set")
+
+
+def op_delete(args):
+    op = {
+        "op": "delete",
+        "path": args.file,
+        "backup": not getattr(args, "no_backup", False),
+        "hash": getattr(args, "hash_prefix", None),
+    }
+    try:
+        out = core_file_op(op)
+    except OpError as e:
+        return fail(f"{e}; file untouched")
+    print(out)
+    return 0
+
+
+def op_rename(args):
+    src = getattr(args, "from_path", None) or getattr(args, "file", None)
+    op = {
+        "op": "rename",
+        "path": src,
+        "to": args.to_path,
+        "hash": getattr(args, "hash_prefix", None),
+    }
+    try:
+        out = core_file_op(op)
+    except OpError as e:
+        return fail(f"{e}; file untouched")
+    print(out)
+    return 0
+
+
+def op_strip_bom(args):
+    for path in args.files:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        if has_bom(raw):
+            text, _enc = decode_strict(raw, path)
+            write_atomic(path, text, backup=False, enc="utf-8")
+            print(f"{path}: BOM stripped")
+        else:
+            print(f"{path}: no BOM")
+    return 0
+
+
+def op_check(args):
+    text, bad = core_check(args.files)
+    print(text)
+    return 1 if bad else 0
+
+
+def op_read(args):
+    try:
+        _write_stdout(core_read(args.file, args.head, args.tail, args.lines, full=getattr(args, "full", False)))
+    except OpError as e:
+        return fail(str(e))
+    return 0
+
+
+def op_grep(args):
+    out, count, skipped, truncated = core_grep(
+        args.pattern, args.files, args.ignore_case, args.max, full=getattr(args, "full", False)
+    )
+    if out:
+        _write_stdout(out + "\n")
+    for p in skipped:
+        print(f"edit.py: skipped binary {p}", file=sys.stderr)
+    if truncated:
+        cap_n = int(args.max) if getattr(args, "max", None) else 200
+        print(f"# grep capped at {cap_n} matches (use --max=0 for all matches)", file=sys.stderr)
+    return 0 if count else 1
+
+
+def op_hash(args):
+    try:
+        print(core_hash(args.files))
+    except OSError as e:
+        return fail(str(e))
+    return 0
+
+
+def load_ops(source):
+    import json
+
+    if source == "-":
+        data = decode_strict(sys.stdin.buffer.read(), "ops payload")[0]
+    else:
+        data = frag_text(source)
+    t = data.strip()
+    if t.startswith("{"):
+        payload = json.loads(t)
+        if isinstance(payload, dict) and isinstance(payload.get("ops"), list):
+            return payload["ops"]
+    if t.startswith("["):
+        ops = json.loads(t)
+        if not isinstance(ops, list):
+            raise OpError("ops JSON must be a list")
+        return ops
+    return [json.loads(l) for l in t.splitlines() if l.strip()]
+
+
+def _run_one(i_op):
+    import time
+
+    i, op = i_op
+    t0 = time.perf_counter()
+    try:
+        out = execute_op(op)
+        return (i, op.get("op", "?"), True, out, round((time.perf_counter() - t0) * 1000))
+    except Exception as e:
+        if isinstance(e, UnicodeDecodeError):
+            return (i, op.get("op", "?"), False, f"OpError: {_clean_decode_msg(e)}", round((time.perf_counter() - t0) * 1000))
+        return (i, op.get("op", "?"), False, f"{type(e).__name__}: {e}", round((time.perf_counter() - t0) * 1000))
+
+
+def op_exec(args):
+    try:
+        ops = load_ops(args.ops)
+    except Exception as e:
+        return fail(f"cannot load ops: {e}")
+    if args.mode == "parallel":
+        seen = {}
+        for i, op in enumerate(ops):
+            if op.get("op") in WRITE_OPS or op.get("op") in ("delete", "rename"):
+                check_paths = [op_path(op)]
+                if op.get("op") == "rename":
+                    check_paths.append(op.get("to") or op.get("dest"))
+                for f in check_paths:
+                    if f in seen:
+                        return fail(f"parallel mode: ops {seen[f]} and {i} both write {f}; refused before executing anything")
+                    seen[f] = i
+    results = [None] * len(ops)
+    ok_count = 0
+    if args.mode == "sequential":
+        stopped = False
+        for i, op in enumerate(ops):
+            if stopped:
+                results[i] = (i, op.get("op", "?"), False, "SKIPPED (earlier failure)", 0)
+                continue
+            r = _run_one((i, op))
+            results[i] = r
+            print(f"[{i}] {r[1]} {'OK' if r[2] else 'FAIL'} {r[4]}ms", flush=True)
+            if r[2]:
+                ok_count += 1
+            elif not args.continue_on_error:
+                stopped = True
+    else:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        with ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
+            futs = {ex.submit(_run_one, (i, op)): i for i, op in enumerate(ops)}
+            for fut in as_completed(futs):
+                r = fut.result()
+                results[r[0]] = r
+                print(f"[{r[0]}] {r[1]} {'OK' if r[2] else 'FAIL'} {r[4]}ms", flush=True)
+                if r[2]:
+                    ok_count += 1
+    for r in results:
+        if r and not r[2]:
+            print(f"  op{r[0]} {r[1]}: {r[3][:400]}")
+    print(f"exec: {ok_count}/{len(ops)} ok mode={args.mode}")
+    return 0 if ok_count == len(ops) else 1
+
+
+def op_serve(args):
+    import json
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    lock = threading.Lock()
+
+    def emit(obj):
+        with lock:
+            sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+    def handle(req):
+        t0 = time.perf_counter()
+        try:
+            out = execute_op(req, _serve=True)
+            return {"id": req.get("id"), "ok": True, "out": out, "ms": round((time.perf_counter() - t0) * 1000, 1)}
+        except Exception as e:
+            if isinstance(e, UnicodeDecodeError):
+                err = f"OpError: {_clean_decode_msg(e)}"
+            else:
+                err = f"{type(e).__name__}: {e}"
+            return {
+                "id": req.get("id"),
+                "ok": False,
+                "error": err,
+                "ms": round((time.perf_counter() - t0) * 1000, 1),
+            }
+
+    pool = ThreadPoolExecutor(max_workers=8)
+    try:
+        while True:
+            line = sys.stdin.buffer.readline()
+            if not line:
+                break
+            try:
+                line = decode_strict(line, "serve")[0].strip()
+            except OpError as e:
+                emit({"id": None, "ok": False, "error": f"OpError: {e}", "ms": 0})
+                continue
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except json.JSONDecodeError:
+                emit({"id": None, "ok": False, "error": "bad json request", "ms": 0})
+                continue
+            if not isinstance(req, dict):
+                emit({"id": None, "ok": False, "error": "bad json request", "ms": 0})
+                continue
+            if req.get("async"):
+                fut = pool.submit(handle, req)
+                fut.add_done_callback(lambda f: emit(f.result()))
+            else:
+                emit(handle(req))
+    finally:
+        pool.shutdown(wait=True)
+    return 0
+
+
+class _NS:
+    """Attribute bag with the fields the op_* functions read (argparse-shaped)."""
+
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+_VALUE_ALIASES = {"hash": "hash_prefix", "expect_hash": "hash_prefix", "max_matches": "max"}
+
+
+def _split_flags(tokens, value_flags, bool_flags):
+    """Parse simple argv into (positionals, opts); None means 'use argparse'.
+
+    Only plain forms are handled here (--flag value, --flag=value, bare
+    boolean flags); anything else (unknown flags, abbreviations, missing
+    values, -h/--help) returns None so the argparse path decides, keeping
+    its surface behavior identical for complex invocations.
+    """
+    pos, opts = [], {}
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "--":
+            pos.extend(tokens[i + 1:])
+            break
+        if t == "-i" and "-i" in bool_flags:
+            opts["ignore_case"] = True
+            i += 1
+            continue
+        if t in bool_flags:
+            opts[t[2:].replace("-", "_")] = True
+            i += 1
+            continue
+        matched = False
+        for f in value_flags:
+            raw_key = f[2:].replace("-", "_")
+            key = _VALUE_ALIASES.get(raw_key, raw_key)
+            if t == f:
+                if i + 1 >= len(tokens) or (tokens[i + 1].startswith("-") and tokens[i + 1] != "-"):
+                    return None
+                opts[key] = tokens[i + 1]
+                i += 2
+                matched = True
+                break
+            if t.startswith(f + "="):
+                opts[key] = t[len(f) + 1:]
+                i += 1
+                matched = True
+                break
+        if matched:
+            continue
+        if t.startswith("-") and t != "-":
+            return None
+        pos.append(t)
+        i += 1
+    return pos, opts
+
+
+def _fast_replace(rest):
+    res = _split_flags(
+        rest,
+        {"--count", "--hash", "--hash-prefix", "--expect-hash", "--old", "--new", "--old-file", "--new-file"},
+        {"--dry-run", "--no-backup", "--no-fsync"},
+    )
+    if res is None:
+        return None
+    pos, opts = res
+    if not pos:
+        return None
+    return op_replace, _NS(
+        file=pos[0], old_new=pos[1:], old=opts.get("old"), new=opts.get("new"),
+        old_file=opts.get("old_file"), new_file=opts.get("new_file"),
+        count=opts.get("count", "1"), dry_run=bool(opts.get("dry_run", False)),
+        no_backup=bool(opts.get("no_backup", False)), no_fsync=bool(opts.get("no_fsync", False)),
+        hash_prefix=opts.get("hash_prefix"),
+    )
+
+
+def _fast_set(rest):
+    res = _split_flags(
+        rest,
+        {"--type", "--hash", "--hash-prefix", "--expect-hash"},
+        {"--dry-run", "--no-backup", "--no-fsync"},
+    )
+    if res is None:
+        return None
+    pos, opts = res
+    if len(pos) != 3:
+        return None
+    type_name = opts.get("type", "auto")
+    if type_name not in ("auto", "str", "int", "bool", "float"):
+        return None
+    return op_json_set, _NS(
+        file=pos[0], key=pos[1], value=pos[2], type_name=type_name,
+        dry_run=bool(opts.get("dry_run", False)),
+        no_backup=bool(opts.get("no_backup", False)), no_fsync=bool(opts.get("no_fsync", False)),
+        hash_prefix=opts.get("hash_prefix"),
+    )
+
+
+def _fast_read(rest):
+    res = _split_flags(rest, {"--head", "--tail", "--lines"}, {"--full"})
+    if res is None:
+        return None
+    pos, opts = res
+    if len(pos) != 1:
+        return None
+    head = tail = None
+    try:
+        if "head" in opts:
+            head = int(opts["head"])
+        if "tail" in opts:
+            tail = int(opts["tail"])
+    except ValueError:
+        return None
+    return op_read, _NS(file=pos[0], head=head, tail=tail, lines=opts.get("lines"), full=bool(opts.get("full", False)))
+
+
+def _fast_grep(rest):
+    res = _split_flags(rest, {"--max", "--max-matches"}, {"--ignore-case", "--case-insensitive", "-i", "--full"})
+    if res is None:
+        return None
+    pos, opts = res
+    if len(pos) < 2:
+        return None
+    try:
+        maxv = int(opts.get("max", "200"))
+    except ValueError:
+        return None
+    ignore = bool(opts.get("ignore_case") or opts.get("case_insensitive"))
+    return op_grep, _NS(pattern=pos[0], files=pos[1:], ignore_case=ignore, max=maxv, full=bool(opts.get("full", False)))
+
+
+def _fast_files(rest, fn):
+    res = _split_flags(rest, set(), set())
+    if res is None:
+        return None
+    pos, _opts = res
+    if not pos:
+        return None
+    return fn, _NS(files=pos)
+
+
+def _fast_batch(rest):
+    res = _split_flags(
+        rest,
+        {"--ops", "--mode", "--hash", "--hash-prefix", "--expect-hash"},
+        {"--dry-run", "--no-backup", "--no-fsync", "--no-diff", "--full"},
+    )
+    if res is None:
+        return None
+    pos, opts = res
+    if len(pos) > 1 or "ops" not in opts:
+        return None
+    mode = opts.get("mode", "sequential")
+    if mode not in ("sequential", "parallel"):
+        return None
+    return op_batch, _NS(
+        file=pos[0] if pos else None, ops=opts["ops"], mode=mode,
+        dry_run=bool(opts.get("dry_run", False)),
+        no_backup=bool(opts.get("no_backup", False)), no_fsync=bool(opts.get("no_fsync", False)),
+        hash_prefix=opts.get("hash_prefix"), no_diff=bool(opts.get("no_diff", False)),
+        full=bool(opts.get("full", False)),
+    )
+
+
+def _fast_typed_set(rest, fn):
+    res = _split_flags(
+        rest,
+        {"--type", "--hash", "--hash-prefix", "--expect-hash"},
+        {"--dry-run", "--no-backup", "--no-fsync"},
+    )
+    if res is None:
+        return None
+    pos, opts = res
+    if len(pos) != 3:
+        return None
+    type_name = opts.get("type", "auto")
+    if type_name not in ("auto", "str", "int", "bool", "float"):
+        return None
+    return fn, _NS(
+        file=pos[0], key=pos[1], value=pos[2], type_name=type_name,
+        dry_run=bool(opts.get("dry_run", False)),
+        no_backup=bool(opts.get("no_backup", False)), no_fsync=bool(opts.get("no_fsync", False)),
+        hash_prefix=opts.get("hash_prefix"),
+    )
+
+
+def _fast_delete(rest):
+    res = _split_flags(rest, {"--hash", "--hash-prefix", "--expect-hash"}, {"--no-backup", "--no-fsync"})
+    if res is None:
+        return None
+    pos, opts = res
+    if len(pos) != 1:
+        return None
+    return op_delete, _NS(
+        file=pos[0], no_backup=bool(opts.get("no_backup", False)),
+        no_fsync=bool(opts.get("no_fsync", False)), hash_prefix=opts.get("hash_prefix"),
+    )
+
+
+def _fast_rename(rest):
+    res = _split_flags(rest, {"--hash", "--hash-prefix", "--expect-hash"}, set())
+    if res is None:
+        return None
+    pos, opts = res
+    if len(pos) != 2:
+        return None
+    return op_rename, _NS(from_path=pos[0], to_path=pos[1], hash_prefix=opts.get("hash_prefix"))
+
+
+def _fast_dispatch(argv):
+    """Return (fn, namespace) for simple argv forms, else None (argparse)."""
+    if not argv:
+        return None
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "replace":
+        return _fast_replace(rest)
+    if cmd in ("set", "json-set"):
+        return _fast_set(rest)
+    if cmd == "toml-set":
+        return _fast_typed_set(rest, op_toml_set)
+    if cmd == "env-set":
+        return _fast_typed_set(rest, op_env_set)
+    if cmd == "delete":
+        return _fast_delete(rest)
+    if cmd == "rename":
+        return _fast_rename(rest)
+    if cmd == "read":
+        return _fast_read(rest)
+    if cmd == "grep":
+        return _fast_grep(rest)
+    if cmd == "hash":
+        return _fast_files(rest, op_hash)
+    if cmd == "check":
+        return _fast_files(rest, op_check)
+    if cmd == "batch":
+        return _fast_batch(rest)
+    if cmd == "serve" and not rest:
+        return op_serve, _NS()
+    return None
+
+
+def main(argv=None):
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    fast = _fast_dispatch(tokens)
+    if fast is None:
+        return _main_argparse(tokens)
+    fn, args = fast
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    try:
+        return fn(args)
+    except FileNotFoundError as e:
+        return fail(str(e))
+    except OpError as e:
+        return fail(str(e))
+    except OSError as e:
+        return fail(str(e))
+    except UnicodeDecodeError as e:
+        return fail(_clean_decode_msg(e))
+    except Exception as e:
+        import json as _json
+
+        if isinstance(e, _json.JSONDecodeError):
+            return fail(f"JSON parse error, file untouched: {e}")
+        raise
+
+
+def _add_hash_flags(p):
+    p.add_argument("--hash", dest="hash_prefix", default=None, help="sha256 prefix guard")
+    p.add_argument("--hash-prefix", dest="hash_prefix", default=None)
+    p.add_argument("--expect-hash", dest="hash_prefix", default=None)
+
+
+def _add_write_flags(p):
+    p.add_argument("--no-backup", action="store_true")
+    p.add_argument("--no-fsync", action="store_true")
+    _add_hash_flags(p)
+
+
+def _main_argparse(argv=None):
+    import argparse
+
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    p = argparse.ArgumentParser(description="BOM-proof atomic editor (gauntlet SPEC).")
+    sub = p.add_subparsers(dest="op", required=True)
+
+    s = sub.add_parser("strip-bom")
+    s.add_argument("files", nargs="+")
+    s.set_defaults(fn=op_strip_bom)
+
+    w = sub.add_parser("write")
+    w.add_argument("file")
+    w.add_argument("text_pos", nargs="?", default=None)
+    w.add_argument("--from", dest="from_file")
+    w.add_argument("--text")
+    _add_write_flags(w)
+    w.set_defaults(fn=op_write)
+
+    a = sub.add_parser("append")
+    a.add_argument("file")
+    a.add_argument("text_pos", nargs="?", default=None)
+    a.add_argument("--from", dest="from_file")
+    a.add_argument("--text")
+    _add_write_flags(a)
+    a.set_defaults(fn=op_append)
+
+    r = sub.add_parser("replace")
+    r.add_argument("file")
+    r.add_argument("old_new", nargs="*", help="OLD NEW (positional form)")
+    r.add_argument("--old")
+    r.add_argument("--new")
+    r.add_argument("--old-file")
+    r.add_argument("--new-file")
+    r.add_argument("--count", default="1", help="N, >=N, or any (default 1)")
+    r.add_argument("--dry-run", action="store_true")
+    _add_write_flags(r)
+    r.set_defaults(fn=op_replace)
+
+    j = sub.add_parser("json-set", aliases=["set"])
+    j.add_argument("file")
+    j.add_argument("key")
+    j.add_argument("value")
+    j.add_argument("--type", dest="type_name", default="auto", choices=["auto", "str", "int", "bool", "float"])
+    j.add_argument("--dry-run", action="store_true")
+    _add_write_flags(j)
+    j.set_defaults(fn=op_json_set)
+
+    ts = sub.add_parser("toml-set")
+    ts.add_argument("file")
+    ts.add_argument("key")
+    ts.add_argument("value")
+    ts.add_argument("--type", dest="type_name", default="auto", choices=["auto", "str", "int", "bool", "float"])
+    ts.add_argument("--dry-run", action="store_true")
+    _add_write_flags(ts)
+    ts.set_defaults(fn=op_toml_set)
+
+    es = sub.add_parser("env-set")
+    es.add_argument("file")
+    es.add_argument("key")
+    es.add_argument("value")
+    es.add_argument("--type", dest="type_name", default="auto", choices=["auto", "str", "int", "bool", "float"])
+    es.add_argument("--dry-run", action="store_true")
+    _add_write_flags(es)
+    es.set_defaults(fn=op_env_set)
+
+    dl = sub.add_parser("delete")
+    dl.add_argument("file")
+    _add_write_flags(dl)
+    dl.set_defaults(fn=op_delete)
+
+    rn = sub.add_parser("rename")
+    rn.add_argument("from_path")
+    rn.add_argument("to_path")
+    _add_hash_flags(rn)
+    rn.set_defaults(fn=op_rename)
+
+    b = sub.add_parser("batch")
+    b.add_argument("file", nargs="?", default=None, help="legacy single-file batch only")
+    b.add_argument("--ops", required=True, help="payload JSON file, or - for stdin")
+    b.add_argument("--mode", choices=["sequential", "parallel"], default="sequential")
+    b.add_argument("--dry-run", action="store_true")
+    b.add_argument("--no-diff", action="store_true")
+    b.add_argument("--full", action="store_true", help="do not elide long diff lines")
+    _add_write_flags(b)
+    b.set_defaults(fn=op_batch)
+
+    c = sub.add_parser("check")
+    c.add_argument("files", nargs="+")
+    c.set_defaults(fn=op_check)
+
+    rd = sub.add_parser("read")
+    rd.add_argument("file")
+    rd.add_argument("--head", type=int)
+    rd.add_argument("--tail", type=int)
+    rd.add_argument("--lines", help="A-B 1-based inclusive")
+    rd.add_argument("--full", action="store_true")
+    rd.set_defaults(fn=op_read)
+
+    g = sub.add_parser("grep")
+    g.add_argument("pattern")
+    g.add_argument("files", nargs="+")
+    g.add_argument("-i", "--ignore-case", "--case-insensitive", dest="ignore_case", action="store_true")
+    g.add_argument("--full", action="store_true")
+    g.add_argument("--max", type=int, default=200)
+    g.add_argument("--max-matches", dest="max", type=int, default=200)
+    g.set_defaults(fn=op_grep)
+
+    hh = sub.add_parser("hash")
+    hh.add_argument("files", nargs="+")
+    hh.set_defaults(fn=op_hash)
+
+    ex = sub.add_parser("exec")
+    ex.add_argument("--ops", required=True, help="JSON list or JSONL ops file, or - for stdin")
+    ex.add_argument("--mode", choices=["sequential", "parallel"], default="sequential")
+    ex.add_argument("--workers", type=int, default=8)
+    ex.add_argument("--continue-on-error", action="store_true")
+    ex.set_defaults(fn=op_exec)
+
+    sv = sub.add_parser("serve")
+    sv.set_defaults(fn=op_serve)
+
+    args = p.parse_args(argv)
+    import json
+
+    try:
+        return args.fn(args)
+    except FileNotFoundError as e:
+        return fail(str(e))
+    except json.JSONDecodeError as e:
+        return fail(f"JSON parse error, file untouched: {e}")
+    except OpError as e:
+        return fail(str(e))
+    except OSError as e:
+        return fail(str(e))
+    except UnicodeDecodeError as e:
+        return fail(_clean_decode_msg(e))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

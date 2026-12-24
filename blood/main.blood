@@ -1,0 +1,5356 @@
+namespace editblood
+
+// editblood: BOM-proof atomic editor (edit-gauntlet SPEC, Blood 0.0.22).
+// Commands: replace, set (json-set), batch, read, grep, hash, check,
+// write, append, strip-bom, serve (JSONL). Stdlib only.
+
+struct Oops {
+    msg: str,
+}
+
+@derive(Copy, Eq)
+enum EncKind {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+    Latin1,
+}
+
+struct Decoded {
+    text: str,
+    enc: EncKind,
+    bom: bool,
+}
+
+fn sha_hex(raw: Vec<u8>) -> str {
+    let b: [u8] = raw
+    std.enc.hex_32(std.crypto.sha256(b))
+}
+
+fn sha12_of(raw: Vec<u8>) -> str {
+    let h: str = sha_hex(raw)
+    h[0..12].clone()
+}
+
+fn has_nul_first(raw: Vec<u8>, limit: u64) -> bool {
+    let b: [u8] = raw
+    let n: u64 = if b.len() < limit { b.len() } else { limit }
+    for i in 0..n {
+        if b[i] == 0u8 { return true }
+    }
+    false
+}
+
+fn has_any_bom(raw: Vec<u8>) -> bool {
+    let b: [u8] = raw
+    if b.len() >= 2u64 && b[0u64] == 0xFFu8 && b[1u64] == 0xFEu8 { return true }
+    if b.len() >= 2u64 && b[0u64] == 0xFEu8 && b[1u64] == 0xFFu8 { return true }
+    if b.len() >= 3u64 && b[0u64] == 0xEFu8 && b[1u64] == 0xBBu8 && b[2u64] == 0xBFu8 { return true }
+    false
+}
+
+fn has_utf8_bom(raw: Vec<u8>) -> bool {
+    let b: [u8] = raw
+    b.len() >= 3u64 && b[0u64] == 0xEFu8 && b[1u64] == 0xBBu8 && b[2u64] == 0xBFu8
+}
+
+fn is_valid_utf8(raw: Vec<u8>) -> bool {
+    let b: [u8] = raw
+    (try std.bytes.validate_utf8(b)).is_ok()
+}
+
+fn sniff_enc(raw: Vec<u8>) -> EncKind {
+    let b: [u8] = raw
+    if b.len() >= 2u64 && b[0u64] == 0xFFu8 && b[1u64] == 0xFEu8 { return EncKind.Utf16Le }
+    if b.len() >= 2u64 && b[0u64] == 0xFEu8 && b[1u64] == 0xFFu8 { return EncKind.Utf16Be }
+    if has_utf8_bom(raw) { return EncKind.Utf8 }
+    if is_valid_utf8(raw) { return EncKind.Utf8 }
+    if has_nul_first(raw, 8192u64) { return EncKind.Utf8 }
+    EncKind.Latin1
+}
+
+fn latin1_decode(raw: Vec<u8>) -> str {
+    let b: [u8] = raw
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for byte in b {
+        if byte < 128u8 {
+            out.push_byte(byte)
+        } else {
+            out.push_byte(0xC0u8 | (byte >> 6u8))
+            out.push_byte(0x80u8 | (byte & 63u8))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn utf16_units(raw: Vec<u8>, le: bool) -> Vec<u16> {
+    let b: [u8] = raw
+    let out: Vec<u16> = Vec.new()
+    let i: u64 = 2u64
+    while i + 1u64 < b.len() {
+        let lo: u16 = b[i].to_u16()
+        let hi: u16 = b[i + 1u64].to_u16()
+        if le {
+            out.push(lo | (hi << 8u16))
+        } else {
+            out.push(hi | (lo << 8u16))
+        }
+        i += 2u64
+    }
+    out
+}
+
+fn decode_raw(raw: Vec<u8>, path: str) -> Decoded fails { Oops } {
+    let enc: EncKind = sniff_enc(raw)
+    match enc {
+        EncKind.Utf16Le | EncKind.Utf16Be => {
+            let le: bool = enc is EncKind.Utf16Le
+            if (raw.len() - 2u64) % 2u64 == 1u64 {
+                fail Oops { msg: "${path}: cannot decode as utf-16 text" }
+            }
+            let units: Vec<u16> = utf16_units(raw, le)
+            match (try std.utf16.utf16_to_utf8_strict(units)) {
+                .Ok(t) => Decoded { text: t, enc: enc, bom: true },
+                .Err(_) => fail Oops { msg: "${path}: cannot decode as utf-16 text" },
+            }
+        },
+        EncKind.Latin1 => Decoded { text: latin1_decode(raw), enc: enc, bom: false },
+        EncKind.Utf8 => {
+            let start: u64 = if has_utf8_bom(raw) { 3u64 } else { 0u64 }
+            let b: [u8] = raw
+            match (try std.text.from_utf8_slice(b[start..b.len()])) {
+                .Ok(t) => Decoded { text: t, enc: enc, bom: has_utf8_bom(raw) },
+                .Err(_) => fail Oops { msg: "${path}: cannot decode as utf-8 text" },
+            }
+        },
+    }
+}
+
+fn contains_nul_byte(text: str) -> bool {
+    let b: [u8] = text
+    std.bytes.find_byte(b, 0u64, b.len(), 0u8) < b.len()
+}
+
+fn decode_clean(raw: Vec<u8>, path: str) -> Decoded fails { Oops } {
+    let enc: EncKind = sniff_enc(raw)
+    if (enc is EncKind.Utf8) && has_nul_first(raw, 8192u64) {
+        fail Oops { msg: "${path}: binary file (refusing to decode as text)" }
+    }
+    let dec: Decoded = decode_raw(raw, path)?
+    if (enc is EncKind.Utf16Le || enc is EncKind.Utf16Be) && contains_nul_byte(dec.text) {
+        fail Oops { msg: "${path}: binary file (refusing to decode as text)" }
+    }
+    dec
+}
+
+fn strip_feff(text: str) -> str {
+    if text.len() == 0u64 { return text.clone() }
+    let d: std.text.Decoded = text.decode_char(0u64)
+    let cp: u32 = d.c
+    if cp == 0xFEFFu32 {
+        text[d.len..text.len()].clone()
+    } else {
+        text.clone()
+    }
+}
+
+fn encode_text(text: str, enc: EncKind) -> Vec<u8> fails { Oops } {
+    match enc {
+        EncKind.Utf16Le | EncKind.Utf16Be => {
+            let t: str = strip_feff(text)
+            let le: bool = enc is EncKind.Utf16Le
+            let units: Vec<u16> = std.utf16.utf8_to_utf16(t)
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            if le {
+                out.push_byte(0xFFu8)
+                out.push_byte(0xFEu8)
+            } else {
+                out.push_byte(0xFEu8)
+                out.push_byte(0xFFu8)
+            }
+            for i in 0..units.len() {
+                let u: u16 = units[i]
+                let lo: u8 = u.to_u8()
+                let hi: u8 = (u >> 8u16).to_u8()
+                if le {
+                    out.push_byte(lo)
+                    out.push_byte(hi)
+                } else {
+                    out.push_byte(hi)
+                    out.push_byte(lo)
+                }
+            }
+            out.into_vec()
+        },
+        EncKind.Latin1 => {
+            let t: str = strip_feff(text)
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            let at: u64 = 0u64
+            while at < t.len() {
+                let d: std.text.Decoded = t.decode_char(at)
+                let cp: u32 = d.c
+                if cp > 0xFFu32 {
+                    fail Oops { msg: "cannot encode as latin-1 text" }
+                }
+                out.push_byte(cp.to_u8())
+                at += d.len
+            }
+            out.into_vec()
+        },
+        EncKind.Utf8 => {
+            let feff: bool = text.len() > 0u64 && text.decode_char(0u64).c == 0xFEFFu32
+            if feff { std.bytes.of_str(strip_feff(text)) } else { std.bytes.of_str(text) }
+        },
+    }
+}
+
+fn ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for byte in b {
+        if byte >= 65u8 && byte <= 90u8 {
+            out.push_byte(byte + 32u8)
+        } else {
+            out.push_byte(byte)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn dominant_crlf(text: str) -> bool {
+    text.contains("\r\n")
+}
+
+fn to_file_nl(frag: str, crlf: bool) -> str {
+    let f1: str = frag.replace("\r\n", "\n")
+    let f2: str = f1.replace("\r", "\n")
+    if crlf { f2.replace("\n", "\r\n") } else { f2 }
+}
+
+fn split_lines(text: str) -> Vec<str> {
+    let b: [u8] = text
+    let out: Vec<str> = Vec.new()
+    let n: u64 = b.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c == 10u8 || c == 13u8 {
+            out.push(text[start..i].clone())
+            if c == 13u8 && i + 1u64 < n && b[i + 1u64] == 10u8 {
+                i += 1u64
+            }
+            i += 1u64
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if start < n {
+        out.push(text[start..n].clone())
+    }
+    out
+}
+
+fn char_count(s: str) -> u64 {
+    let at: u64 = 0u64
+    let n: u64 = 0u64
+    while at < s.len() {
+        let d: std.text.Decoded = s.decode_char(at)
+        at += d.len
+        n += 1u64
+    }
+    n
+}
+
+fn first_chars(s: str, k: u64) -> str {
+    let at: u64 = 0u64
+    let n: u64 = 0u64
+    while n < k && at < s.len() {
+        let d: std.text.Decoded = s.decode_char(at)
+        at += d.len
+        n += 1u64
+    }
+    s[0..at].clone()
+}
+
+fn elide_line(line: str) -> str {
+    let n: u64 = char_count(line)
+    if n <= 200u64 { return line.clone() }
+    let head: str = first_chars(line, 200u64)
+    "${head}...[+${n - 200u64} chars]"
+}
+
+fn chars_of(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for c: u32 in s.chars() {
+        out.push(c)
+    }
+    out
+}
+
+fn find_sub(hay: [u8], needle: [u8], from: u64) -> u64 {
+    if needle.len() == 0u64 { return from }
+    std.bytes.find(hay, from, hay.len(), needle)
+}
+
+fn count_sub(text: str, needle: str) -> u64 {
+    let hay: [u8] = text
+    let ned: [u8] = needle
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos <= hay.len() {
+        let at: u64 = find_sub(hay, ned, pos)
+        if at >= hay.len() { break }
+        count += 1u64
+        pos = at + ned.len()
+    }
+    count
+}
+
+fn replace_all_bytes(text: str, old: str, new: str) -> str {
+    let hay: [u8] = text
+    let ned: [u8] = old
+    let rep: [u8] = new
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    loop {
+        let at: u64 = find_sub(hay, ned, pos)
+        if at >= hay.len() {
+            out.push_bytes(hay[pos..hay.len()])
+            break
+        }
+        out.push_bytes(hay[pos..at])
+        out.push_bytes(rep)
+        pos = at + ned.len()
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn trim_owned(s: str) -> str {
+    s.trim().clone()
+}
+
+fn parse_i64_loose(s: str) -> Option<i64> {
+    let t: str = trim_owned(s)
+    try { std.num.parse_i64(t)? }
+}
+
+fn parse_u64_loose(s: str) -> Option<u64> {
+    let t: str = trim_owned(s)
+    try { std.num.parse_u64(t)? }
+}
+
+fn parse_f64_loose(s: str) -> Option<f64> {
+    let t: str = trim_owned(s)
+    try { std.num.parse_f64(t)? }
+}
+
+fn rd_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Oops } {
+    match (try std.sys.Fs.read(path)) {
+        .Ok(b) => b,
+        .Err(e) => fail Oops { msg: "$e" },
+    }
+}
+
+fn exists_b(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+fn mkdirs_path(dir: str) needs { std.sys.Fs } {
+    let b: [u8] = dir
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let j: u64 = i
+        while j < n && b[j] != 47u8 && b[j] != 92u8 {
+            j += 1u64
+        }
+        if j > i {
+            let prefix: str = dir[0..j].clone()
+            let is_drive: bool = prefix.len() == 2u64 && prefix.ends_with(":")
+            if !is_drive && prefix != "." {
+                let _ = try std.sys.Fs.create_dir(prefix)
+            }
+        }
+        i = j + 1u64
+    }
+}
+
+fn mkdirs_parent(path: str) needs { std.sys.Fs } {
+    let b: [u8] = path
+    let n: u64 = b.len()
+    let li: Option<u64> = .None
+    for i in 0..n {
+        if b[i] == 47u8 || b[i] == 92u8 {
+            li = .Some(i)
+        }
+    }
+    match li {
+        .Some(idx) => {
+            if idx > 0u64 {
+                let dir: str = path[0..idx].clone()
+                if !exists_b(dir) {
+                    mkdirs_path(dir)
+                }
+            }
+        },
+        .None => (),
+    }
+}
+
+fn lstat_ok(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn is_symlink_b(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.read_link(path)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+// Resolve a symlink path to its real target (chains followed by Fs.resolve).
+// A dangling symlink is a clean error here, before anything is touched:
+// the link itself is never replaced by the temp+rename write below.
+fn resolve_effective(path: str) -> str needs { std.sys.Fs } fails { Oops } {
+    if !is_symlink_b(path) { return path.clone() }
+    match (try std.sys.Fs.resolve(path)) {
+        .Ok(r) => {
+            if lstat_ok(r) {
+                r
+            } else {
+                fail Oops { msg: "${path}: cannot resolve symlink target (dangling symlink)" }
+            }
+        },
+        .Err(e) => fail Oops { msg: "${path}: cannot resolve symlink target: $e" },
+    }
+}
+
+fn write_atomic(path: str, text: str, backup: bool, sync: bool, enc: EncKind, orig_raw: Vec<u8>, has_orig: bool) -> () needs { std.sys.Fs } fails { Oops } {
+    let data: Vec<u8> = encode_text(text, enc)?
+    // One lstat covers exists + symlink + nlink (the common non-symlink case
+    // previously paid read_link + two stats here).
+    let effective: str = path.clone()
+    let eff_exists: bool = false
+    let nlink: u64 = 0u64
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => {
+            if st.kind is std.sys.FileKind.Symlink {
+                effective = resolve_effective(path)?
+                match (try std.sys.Fs.stat(effective)) {
+                    .Ok(st2) => {
+                        eff_exists = true
+                        nlink = st2.nlink
+                    },
+                    .Err(_) => (),
+                }
+            } else {
+                eff_exists = true
+                nlink = st.nlink
+            }
+        },
+        .Err(_) => (),
+    }
+    if backup && eff_exists {
+        let orig: Vec<u8> = if has_orig { orig_raw.clone() } else { rd_bytes(effective)? }
+        let bp: str = "${effective}.pre-edit.bak"
+        match (try std.sys.Fs.write_atomic(bp, orig)) {
+            .Ok(_) => (),
+            .Err(e) => fail Oops { msg: "$e" },
+        }
+    }
+    mkdirs_parent(effective)
+    if eff_exists && nlink > 1u64 {
+        // Hardlinked target: write in place so every link observes the new
+        // bytes (a temp+rename would silently break the link set).
+        let fd: std.os.Fd = match (try std.sys.Fs.open(effective, std.sys.OpenHow.Truncate)) {
+            .Ok(f) => f,
+            .Err(e) => fail Oops { msg: "$e" },
+        }
+        let wres: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, data)
+        let serr: str = ""
+        match wres {
+            .Ok(_) => {
+                if sync {
+                    match (try std.sys.Fs.sync(fd, std.os.SyncMode.Stable)) {
+                        .Ok(_) => (),
+                        .Err(e) => serr = "$e",
+                    }
+                }
+            },
+            .Err(e) => serr = "$e",
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if serr.len() > 0u64 {
+            fail Oops { msg: serr }
+        }
+        return ()
+    }
+    if sync {
+        match (try std.sys.Fs.write(effective, data)) {
+            .Ok(_) => (),
+            .Err(e) => fail Oops { msg: "$e" },
+        }
+    } else {
+        match (try std.sys.Fs.write_atomic(effective, data)) {
+            .Ok(_) => (),
+            .Err(e) => fail Oops { msg: "$e" },
+        }
+    }
+}
+
+struct FileState {
+    path: str,
+    existed: bool,
+    inmem: bool,
+    orig_text: str,
+    orig_raw: Vec<u8>,
+    current: str,
+    enc: EncKind,
+    backup: bool,
+    sync: bool,
+    deleted: bool = false,
+    renamed_away: bool = false,
+    move_from: str = "",
+    rename_snapshot: str = "",
+    revived: bool = false,
+    delete_backup: bool = true,
+}
+
+struct BatchAction {
+    kind: str = "",
+    path: str = "",
+    to_path: str = "",
+    backup: bool = true,
+    snapshot: str = "",
+    src_orig_text: str = "",
+    src_orig_raw: Vec<u8> = [],
+    src_has_orig: bool = false,
+    src_backup: bool = true,
+    src_sync: bool = true,
+    enc: EncKind = EncKind.Utf8,
+}
+
+fn state_for(path: str) -> FileState needs { std.sys.Fs } fails { Oops } {
+    if exists_b(path) {
+        let raw: Vec<u8> = rd_bytes(path)?
+        let dec: Decoded = decode_clean(raw, path)?
+        FileState {
+            path: path.clone(),
+            existed: true,
+            inmem: true,
+            orig_text: dec.text.clone(),
+            orig_raw: raw,
+            current: dec.text,
+            enc: dec.enc,
+            backup: true,
+            sync: true,
+        }
+    } else {
+        FileState {
+            path: path.clone(),
+            existed: false,
+            inmem: false,
+            orig_text: "",
+            orig_raw: Vec.new(),
+            current: "",
+            enc: EncKind.Utf8,
+            backup: true,
+            sync: true,
+        }
+    }
+}
+
+fn check_op_hash(st: FileState, op: Op) -> () fails { Oops } {
+    if op.hash_prefix.len() == 0u64 { return }
+    let want: str = ascii_lower(op.hash_prefix)
+    let cands: Vec<str> = Vec.new()
+    if st.existed {
+        cands.push(sha_hex(st.orig_raw))
+    }
+    if st.inmem {
+        let bytes: Vec<u8> = encode_text(st.current, st.enc)?
+        cands.push(sha_hex(bytes))
+    }
+    if cands.len() == 0u64 {
+        fail Oops { msg: "${st.path}: hash guard failed (file does not exist, expected prefix ${op.hash_prefix})" }
+    }
+    for c in cands {
+        if c.starts_with(want) { return }
+    }
+    let first12: str = cands[0u64][0..12].clone()
+    fail Oops { msg: "${st.path}: hash guard failed (expected prefix ${op.hash_prefix}, actual ${first12})" }
+}
+
+// count spec: kind 0=any 1=eq 2=min, n as i64
+fn parse_count_spec(spec: str) -> (u8, i64) fails { Oops } {
+    let s: str = trim_owned(spec)
+    if s.len() == 0u64 {
+        fail Oops { msg: "invalid count spec '${spec}'" }
+    }
+    if ascii_lower(s) == "any" { return (0u8, 0i64) }
+    if s.starts_with(">=") {
+        let rest: str = s[2..s.len()].clone()
+        match parse_i64_loose(rest) {
+            .Some(n) => return (2u8, n),
+            .None => fail Oops { msg: "invalid count spec '${spec}'" },
+        }
+    }
+    match parse_i64_loose(s) {
+        .Some(n) => (1u8, n),
+        .None => fail Oops { msg: "invalid count spec '${spec}'" },
+    }
+}
+
+fn count_ok(found: u64, kind: u8, n: i64) -> bool {
+    if kind == 0u8 { return true }
+    let f: i64 = found.to_i64()
+    if kind == 2u8 { f >= n } else { f == n }
+}
+
+fn apply_replace_text(text: str, old: str, new: str, spec: (u8, i64)) -> (str, u64) fails { Oops } {
+    if old.len() == 0u64 {
+        fail Oops { msg: "replace: old must not be empty" }
+    }
+    // Single pass: count while building (non-overlapping, same advance as
+    // count_sub + replace_all_bytes previously), guard checked after.
+    let hay: [u8] = text
+    let ned: [u8] = old
+    let rep: [u8] = new
+    let built: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bpos: u64 = 0u64
+    let found: u64 = 0u64
+    loop {
+        let at: u64 = find_sub(hay, ned, bpos)
+        if at >= hay.len() {
+            built.push_bytes(hay[bpos..hay.len()])
+            break
+        }
+        found += 1u64
+        built.push_bytes(hay[bpos..at])
+        built.push_bytes(rep)
+        bpos = at + ned.len()
+    }
+    if !count_ok(found, spec.0, spec.1) {
+        let want: str = if spec.0 == 0u8 {
+            "any"
+        } else if spec.0 == 2u8 {
+            ">="
+        } else {
+            ""
+        }
+        let want_full: str = if spec.0 == 0u8 {
+            want
+        } else if spec.0 == 2u8 {
+            "${want}${spec.1}"
+        } else {
+            "${spec.1}"
+        }
+        fail Oops { msg: "count guard failed (expected ${want_full}, found ${found})" }
+    }
+    (std.text.from_utf8_lossy(built.view_of()), found)
+}
+
+fn jfield(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => .Some(x.to_owned()),
+        .None => .None,
+    }
+}
+
+fn jstr_of(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        .Bool { value } => if value { "true" } else { "false" },
+        .Null => "",
+        .List { .. } | .Object { .. } => "",
+    }
+}
+
+fn jtruthy(v: std.json.Value) -> bool {
+    match v {
+        .Bool { value } => value,
+        .Number { value } => match parse_f64_loose(value.text) {
+            .Some(f) => f != 0.0,
+            .None => value.text.len() > 0u64,
+        },
+        .Str { value } => value.len() > 0u64,
+        .Null => false,
+        .List { .. } | .Object { .. } => v.len() > 0u64,
+    }
+}
+
+fn is_digits(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 { return false }
+    for byte in b {
+        if byte < 48u8 || byte > 57u8 { return false }
+    }
+    true
+}
+
+fn canon_int_text(s: str) -> Option<str> {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    if n == 0u64 { return .None }
+    let neg: bool = b[0u64] == 45u8
+    let start: u64 = if neg || b[0u64] == 43u8 { 1u64 } else { 0u64 }
+    if start >= n { return .None }
+    let i: u64 = start
+    while i < n {
+        let c: u8 = b[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        i += 1u64
+    }
+    let j: u64 = start
+    while j < n && b[j] == 48u8 {
+        j += 1u64
+    }
+    if j >= n { return .Some("0") }
+    let digits: str = s[j..n].clone()
+    if neg { .Some("-${digits}") } else { .Some(digits) }
+}
+
+fn is_float_syntax(s: str) -> bool {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    if i < n && (b[i] == 43u8 || b[i] == 45u8) {
+        i += 1u64
+    }
+    let mant: u64 = 0u64
+    while i < n && b[i] >= 48u8 && b[i] <= 57u8 {
+        i += 1u64
+        mant += 1u64
+    }
+    let has_dot: bool = false
+    if i < n && b[i] == 46u8 {
+        has_dot = true
+        i += 1u64
+        while i < n && b[i] >= 48u8 && b[i] <= 57u8 {
+            i += 1u64
+            mant += 1u64
+        }
+    }
+    if mant == 0u64 { return false }
+    let has_exp: bool = false
+    if i < n && (b[i] == 101u8 || b[i] == 69u8) {
+        has_exp = true
+        i += 1u64
+        if i < n && (b[i] == 43u8 || b[i] == 45u8) {
+            i += 1u64
+        }
+        let ed: u64 = 0u64
+        while i < n && b[i] >= 48u8 && b[i] <= 57u8 {
+            i += 1u64
+            ed += 1u64
+        }
+        if ed == 0u64 { return false }
+    }
+    i == n && (has_dot || has_exp)
+}
+
+fn typed_str(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => match canon_int_text(value.text) {
+            .Some(c) => c,
+            .None => value.text.clone(),
+        },
+        .Bool { value } => if value { "true" } else { "false" },
+        .Null => "null",
+        .List { .. } | .Object { .. } => v.encode(),
+    }
+}
+
+fn int_from_value(v: std.json.Value) -> std.json.Value fails { Oops } {
+    match v {
+        .Bool { value } => std.json.Value.from_i64(if value { 1i64 } else { 0i64 }),
+        .Number { value } => {
+            let txt: str = value.text.clone()
+            match canon_int_text(txt) {
+                .Some(c) => match parse_i64_loose(c) {
+                    .Some(n) => std.json.Value.from_i64(n),
+                    .None => std.json.Value.Number { value: std.json.Number { text: c } },
+                },
+                .None => match parse_f64_loose(txt) {
+                    .Some(f) => std.json.Value.from_i64(f.to_i64()),
+                    .None => fail Oops { msg: "invalid int value" },
+                },
+            }
+        },
+        .Null | .Str { .. } | .List { .. } | .Object { .. } => fail Oops { msg: "invalid int value" },
+    }
+}
+
+fn float_from_value(v: std.json.Value) -> std.json.Value fails { Oops } {
+    match v {
+        .Bool { value } => std.json.Value.from_f64(if value { 1.0 } else { 0.0 }),
+        .Number { value } => match parse_f64_loose(value.text) {
+            .Some(f) => std.json.Value.from_f64(f),
+            .None => fail Oops { msg: "invalid float value" },
+        },
+        .Null | .Str { .. } | .List { .. } | .Object { .. } => fail Oops { msg: "invalid float value" },
+    }
+}
+
+fn bool_from_value(v: std.json.Value) -> bool {
+    match v {
+        .Bool { value } => value,
+        .Number { value } => match parse_f64_loose(value.text) {
+            .Some(f) => f != 0.0,
+            .None => value.text.len() > 0u64,
+        },
+        .Str { value } => value.len() > 0u64,
+        .Null => false,
+        .List { .. } | .Object { .. } => v.len() > 0u64,
+    }
+}
+
+fn auto_str(s: str) -> std.json.Value {
+    let low: str = ascii_lower(s)
+    if low == "true" { return std.json.Value.Bool { value: true } }
+    if low == "false" { return std.json.Value.Bool { value: false } }
+    if low == "null" { return std.json.Value.Null }
+    match canon_int_text(s) {
+        .Some(c) => match parse_i64_loose(c) {
+            .Some(n) => std.json.Value.from_i64(n),
+            .None => std.json.Value.Number { value: std.json.Number { text: c } },
+        },
+        .None => {
+            if is_float_syntax(s) {
+                match parse_f64_loose(s) {
+                    .Some(f) => std.json.Value.from_f64(f),
+                    .None => std.json.Value.Str { value: s.clone() },
+                }
+            } else {
+                std.json.Value.Str { value: s.clone() }
+            }
+        },
+    }
+}
+
+fn convert_str(s: str, t: str) -> std.json.Value fails { Oops } {
+    if t == "str" {
+        return std.json.Value.Str { value: s.clone() }
+    }
+    if t == "bool" {
+        let low: str = ascii_lower(s)
+        if low == "true" || low == "1" { return std.json.Value.Bool { value: true } }
+        if low == "false" || low == "0" { return std.json.Value.Bool { value: false } }
+        fail Oops { msg: "invalid bool value '${s}'" }
+    }
+    if t == "int" {
+        let tr: str = trim_owned(s)
+        let holder: str = tr.clone()
+        match canon_int_text(holder) {
+            .Some(c) => match parse_i64_loose(c) {
+                .Some(n) => return std.json.Value.from_i64(n),
+                .None => return std.json.Value.Number { value: std.json.Number { text: c } },
+            },
+            .None => fail Oops { msg: "invalid int value '${s}'" },
+        }
+    }
+    if t == "float" {
+        match parse_f64_loose(s) {
+            .Some(f) => return std.json.Value.from_f64(f),
+            .None => fail Oops { msg: "invalid float value '${s}'" },
+        }
+    }
+    auto_str(s)
+}
+
+fn convert_value(v: std.json.Value, t0: str) -> std.json.Value fails { Oops } {
+    let t: str = if t0.len() == 0u64 { "auto" } else { t0.clone() }
+    match v.as_str() {
+        .Some(s) => convert_str(s, t)?,
+        .None => {
+            if t == "str" {
+                std.json.Value.Str { value: typed_str(v) }
+            } else if t == "int" {
+                int_from_value(v)?
+            } else if t == "float" {
+                float_from_value(v)?
+            } else if t == "bool" {
+                std.json.Value.Bool { value: bool_from_value(v) }
+            } else {
+                v.clone()
+            }
+        },
+    }
+}
+
+fn json_quote(s: str) -> str {
+    let hexd: [u8; 16] = b"0123456789abcdef"
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(34u8)
+    for c in b {
+        if c == 34u8 {
+            out.push_str("\\\"")
+        } else if c == 92u8 {
+            out.push_str("\\\\")
+        } else if c == 8u8 {
+            out.push_str("\\b")
+        } else if c == 12u8 {
+            out.push_str("\\f")
+        } else if c == 10u8 {
+            out.push_str("\\n")
+        } else if c == 13u8 {
+            out.push_str("\\r")
+        } else if c == 9u8 {
+            out.push_str("\\t")
+        } else if c < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hexd[(c >> 4u8).to_u64()])
+            out.push_byte(hexd[(c & 15u8).to_u64()])
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte(34u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn push_indent(mut s: str, indent: u64) {
+    let i: u64 = 0u64
+    while i < indent {
+        s.push("  ")
+        i += 1u64
+    }
+}
+
+fn write_pretty(v: std.json.Value, mut s: str, indent: u64) {
+    match v {
+        .Null => s.push("null"),
+        .Bool { value } => s.push(if value { "true" } else { "false" }),
+        .Number { value } => s.push(value.text),
+        .Str { value } => s.push(json_quote(value)),
+        .List { items } => {
+            if items.len() == 0u64 {
+                s.push("[]")
+            } else {
+                s.push("[\n")
+                for j in 0..items.len() {
+                    if j > 0u64 { s.push(",\n") }
+                    push_indent(mut s, indent + 1u64)
+                    let ev: std.json.Value = items.get(j).clone()
+                    write_pretty(ev, mut s, indent + 1u64)
+                }
+                s.push("\n")
+                push_indent(mut s, indent)
+                s.push("]")
+            }
+        },
+        .Object { keys, values } => {
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            if n == 0u64 {
+                s.push("{}")
+            } else {
+                s.push("{\n")
+                for j in 0..n {
+                    if j > 0u64 { s.push(",\n") }
+                    push_indent(mut s, indent + 1u64)
+                    let k: str = keys.get(j).clone()
+                    s.push(json_quote(k))
+                    s.push(": ")
+                    let ev: std.json.Value = values.get(j).clone()
+                    write_pretty(ev, mut s, indent + 1u64)
+                }
+                s.push("\n")
+                push_indent(mut s, indent)
+                s.push("}")
+            }
+        },
+    }
+}
+
+fn pretty_of(v: std.json.Value) -> str {
+    let s: str = ""
+    write_pretty(v, mut s, 0u64)
+    s
+}
+
+fn empty_obj() -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.finish()
+}
+
+fn parse_json_val(text: str) -> std.json.Value fails { Oops } {
+    match (try std.json.Value.parse(text)) {
+        .Ok(v) => v,
+        .Err(e) => fail Oops { msg: "invalid JSON: ${e.format()}" },
+    }
+}
+
+fn jsonc_strip(text: str) -> str {
+    let b: [u8] = text
+    let n: u64 = b.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c == 34u8 {
+            let j: u64 = i + 1u64
+            while j < n {
+                if b[j] == 92u8 {
+                    j += 2u64
+                    continue
+                }
+                if b[j] == 34u8 {
+                    j += 1u64
+                    break
+                }
+                j += 1u64
+            }
+            if j > n { j = n }
+            out.push_bytes(b[i..j])
+            i = j
+        } else if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            while i < n && b[i] != 10u8 {
+                i += 1u64
+            }
+        } else if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            i += 2u64
+            while i + 1u64 < n && !(b[i] == 42u8 && b[i + 1u64] == 47u8) {
+                i += 1u64
+            }
+            if i + 1u64 < n { i += 2u64 } else { i = n }
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    let s1: str = std.text.from_utf8_lossy(out.view_of())
+    let b2: [u8] = s1
+    let n2: u64 = b2.len()
+    let out2: std.bytes.Bytes = std.bytes.Bytes.new()
+    let k: u64 = 0u64
+    while k < n2 {
+        let c: u8 = b2[k]
+        if c == 34u8 {
+            let j: u64 = k + 1u64
+            while j < n2 {
+                if b2[j] == 92u8 {
+                    j += 2u64
+                    continue
+                }
+                if b2[j] == 34u8 {
+                    j += 1u64
+                    break
+                }
+                j += 1u64
+            }
+            if j > n2 { j = n2 }
+            out2.push_bytes(b2[k..j])
+            k = j
+        } else if c == 44u8 {
+            let j: u64 = k + 1u64
+            while j < n2 && (b2[j] == 32u8 || b2[j] == 9u8 || b2[j] == 13u8 || b2[j] == 10u8) {
+                j += 1u64
+            }
+            if j < n2 && (b2[j] == 125u8 || b2[j] == 93u8) {
+                k += 1u64
+            } else {
+                out2.push_byte(c)
+                k += 1u64
+            }
+        } else {
+            out2.push_byte(c)
+            k += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out2.view_of())
+}
+
+fn parse_json_tolerant(text: str) -> (std.json.Value, bool) fails { Oops } {
+    match (try std.json.Value.parse(text)) {
+        .Ok(v) => (v, true),
+        .Err(e) => {
+            let st: str = jsonc_strip(text)
+            match (try std.json.Value.parse(st)) {
+                .Ok(v) => (v, false),
+                .Err(_) => fail Oops { msg: "invalid JSON: ${e.format()}" },
+            }
+        },
+    }
+}
+
+fn check_json_path(path: str, text: str) -> () fails { Oops } {
+    if ascii_lower(path).ends_with(".json") {
+        match (try std.json.Value.parse(text)) {
+            .Ok(_) => (),
+            .Err(e) => {
+                let st: str = jsonc_strip(text)
+                match (try std.json.Value.parse(st)) {
+                    .Ok(_) => (),
+                    .Err(_) => fail Oops { msg: "${path}: invalid JSON: ${e.format()}" },
+                }
+            },
+        }
+    }
+}
+
+fn list_index_of(key: str, last: bool) -> u64 fails { Oops } {
+    if !is_digits(key) {
+        if last {
+            fail Oops { msg: "cannot set '${key}' on list" }
+        }
+        fail Oops { msg: "cannot descend into list at '${key}'" }
+    }
+    let b: [u8] = key
+    let acc: u64 = 0u64
+    for c in b {
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+        if acc > 1000000u64 {
+            fail Oops { msg: "list index too large '${key}'" }
+        }
+    }
+    acc
+}
+
+fn set_in(v: std.json.Value, keys: Vec<str>, depth: u64, val: std.json.Value) -> std.json.Value fails { Oops } {
+    let key: str = keys[depth].clone()
+    let last: bool = depth + 1u64 == keys.len()
+    match v {
+        .Object { keys: ks, values: vs } => {
+            let n: u64 = if ks.len() < vs.len() { ks.len() } else { vs.len() }
+            let last_idx: u64 = n
+            let i: u64 = 0u64
+            while i < n {
+                if ks.get(i) == key { last_idx = i }
+                i += 1u64
+            }
+            let ob: std.json.ObjectBuilder = std.json.object()
+            let j: u64 = 0u64
+            while j < n {
+                if ks.get(j) == key {
+                    if j == last_idx {
+                        if last {
+                            ob.push(key.clone(), val.clone())
+                        } else {
+                            let child: std.json.Value = set_in(vs.get(j).clone(), keys, depth + 1u64, val.clone())?
+                            ob.push(key.clone(), child)
+                        }
+                    }
+                } else {
+                    ob.push(ks.get(j).clone(), vs.get(j).clone())
+                }
+                j += 1u64
+            }
+            if last_idx == n {
+                if last {
+                    ob.push(key.clone(), val.clone())
+                } else {
+                    let child: std.json.Value = set_in(empty_obj(), keys, depth + 1u64, val.clone())?
+                    ob.push(key.clone(), child)
+                }
+            }
+            ob.finish()
+        },
+        .List { items } => {
+            let idx: u64 = list_index_of(key, last)?
+            let n: u64 = items.len()
+            let child: std.json.Value = if last {
+                val.clone()
+            } else if idx < n {
+                set_in(items.get(idx).clone(), keys, depth + 1u64, val.clone())?
+            } else {
+                set_in(empty_obj(), keys, depth + 1u64, val.clone())?
+            }
+            let total: u64 = if n > idx + 1u64 { n } else { idx + 1u64 }
+            let parts: str = "["
+            for j in 0..total {
+                if j > 0u64 { parts.push(",") }
+                if j == idx {
+                    parts.push(child.encode())
+                } else if j < n {
+                    let ev: std.json.Value = items.get(j).clone()
+                    parts.push(ev.encode())
+                } else if last {
+                    parts.push("null")
+                } else {
+                    parts.push("{}")
+                }
+            }
+            parts.push("]")
+            match (try std.json.Value.parse(parts)) {
+                .Ok(x) => x,
+                .Err(e) => fail Oops { msg: "invalid JSON: ${e.format()}" },
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => set_in(empty_obj(), keys, depth, val)?,
+    }
+}
+
+fn json_path_exists(v: std.json.Value, keys: Vec<str>, depth: u64) -> bool {
+    let key: str = keys[depth].clone()
+    let last: bool = depth + 1u64 == keys.len()
+    match v {
+        .Object { keys: ks, values: vs } => {
+            let n: u64 = if ks.len() < vs.len() { ks.len() } else { vs.len() }
+            let fi: Option<u64> = .None
+            for i in 0..n {
+                if ks.get(i) == key { fi = .Some(i) }
+            }
+            match fi {
+                .Some(i) => if last { true } else { json_path_exists(vs.get(i).clone(), keys, depth + 1u64) },
+                .None => false,
+            }
+        },
+        .List { items } => {
+            if !is_digits(key) {
+                false
+            } else {
+                match parse_u64_loose(key) {
+                    .Some(idx) => {
+                        if idx < items.len() {
+                            if last { true } else { json_path_exists(items.get(idx).clone(), keys, depth + 1u64) }
+                        } else {
+                            false
+                        }
+                    },
+                    .None => false,
+                }
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => false,
+    }
+}
+
+fn jskip_ws(b: [u8], i0: u64) -> u64 {
+    let i: u64 = i0
+    let n: u64 = b.len()
+    while i < n {
+        let c: u8 = b[i]
+        if c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8 {
+            i += 1u64
+            continue
+        }
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            while i < n && b[i] != 10u8 {
+                i += 1u64
+            }
+            continue
+        }
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            i += 2u64
+            while i + 1u64 < n && !(b[i] == 42u8 && b[i + 1u64] == 47u8) {
+                i += 1u64
+            }
+            if i + 1u64 < n { i += 2u64 } else { i = n }
+            continue
+        }
+        break
+    }
+    i
+}
+
+fn jvalue_end(b: [u8], i0: u64) -> Option<u64> {
+    let i: u64 = i0
+    let n: u64 = b.len()
+    if i >= n { return .None }
+    let c: u8 = b[i]
+    if c == 34u8 {
+        i += 1u64
+        while i < n {
+            let ch: u8 = b[i]
+            if ch == 92u8 {
+                i += 2u64
+                continue
+            }
+            if ch == 34u8 { return .Some(i + 1u64) }
+            i += 1u64
+        }
+        return .None
+    }
+    if c == 123u8 || c == 91u8 {
+        let depth: i64 = 0i64
+        while i < n {
+            let ch: u8 = b[i]
+            if ch == 34u8 {
+                match jvalue_end(b, i) {
+                    .Some(e) => i = e,
+                    .None => return .None,
+                }
+                continue
+            }
+            if ch == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+                while i < n && b[i] != 10u8 {
+                    i += 1u64
+                }
+                continue
+            }
+            if ch == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+                i += 2u64
+                while i + 1u64 < n && !(b[i] == 42u8 && b[i + 1u64] == 47u8) {
+                    i += 1u64
+                }
+                if i + 1u64 < n { i += 2u64 } else { i = n }
+                continue
+            }
+            if ch == 123u8 || ch == 91u8 {
+                depth += 1i64
+            } else if ch == 125u8 || ch == 93u8 {
+                depth -= 1i64
+                if depth == 0i64 { return .Some(i + 1u64) }
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    let j: u64 = i
+    while j < n {
+        let ch: u8 = b[j]
+        if ch == 32u8 || ch == 9u8 || ch == 13u8 || ch == 10u8 || ch == 44u8 || ch == 125u8 || ch == 93u8 {
+            break
+        }
+        if ch == 47u8 && j + 1u64 < n && (b[j + 1u64] == 47u8 || b[j + 1u64] == 42u8) {
+            break
+        }
+        j += 1u64
+    }
+    .Some(j)
+}
+
+// Locate the raw value span for dotted keys in JSON/JSONC text. The scanner
+// skips strings, escapes and // + /* */ comments, so spans and key matches
+// are never fooled by comment or string contents. Last duplicate key wins.
+fn json_find_span(text: str, keys: Vec<str>) -> Option<(u64, u64)> {
+    let b: [u8] = text
+    let n: u64 = b.len()
+    let cur: u64 = jskip_ws(b, 0u64)
+    if cur >= n || (b[cur] != 123u8 && b[cur] != 91u8) { return .None }
+    for seg_index in 0..keys.len() {
+        let seg: str = keys[seg_index].clone()
+        let last: bool = seg_index + 1u64 == keys.len()
+        if b[cur] == 123u8 {
+            let i: u64 = jskip_ws(b, cur + 1u64)
+            let found: Option<(u64, u64)> = .None
+            loop {
+                i = jskip_ws(b, i)
+                if i >= n { return .None }
+                if b[i] == 125u8 { break }
+                if b[i] != 34u8 { return .None }
+                let ks: u64 = i
+                let ke: u64 = match jvalue_end(b, i) {
+                    .Some(e) => e,
+                    .None => return .None,
+                }
+                let tok: str = text[ks..ke].clone()
+                let kstr: str = match (try std.json.Value.parse(tok)) {
+                    .Ok(v) => match v {
+                        .Str { value } => value.clone(),
+                        .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => return .None,
+                    },
+                    .Err(_) => return .None,
+                }
+                i = jskip_ws(b, ke)
+                if i >= n || b[i] != 58u8 { return .None }
+                i = jskip_ws(b, i + 1u64)
+                let vs: u64 = i
+                let ve: u64 = match jvalue_end(b, i) {
+                    .Some(e) => e,
+                    .None => return .None,
+                }
+                if kstr == seg { found = .Some((vs, ve)) }
+                i = jskip_ws(b, ve)
+                if i < n && b[i] == 44u8 {
+                    i += 1u64
+                    continue
+                }
+                if i < n && b[i] == 125u8 { break }
+                return .None
+            }
+            let f: (u64, u64) = match found {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            if last { return .Some(f) }
+            cur = f.0
+            if cur >= n || (b[cur] != 123u8 && b[cur] != 91u8) { return .None }
+        } else if b[cur] == 91u8 {
+            if !is_digits(seg) { return .None }
+            let want: u64 = match parse_u64_loose(seg) {
+                .Some(w) => w,
+                .None => return .None,
+            }
+            let i2: u64 = jskip_ws(b, cur + 1u64)
+            let found2: Option<(u64, u64)> = .None
+            let idx: u64 = 0u64
+            loop {
+                i2 = jskip_ws(b, i2)
+                if i2 >= n { return .None }
+                if b[i2] == 93u8 { break }
+                let vs2: u64 = i2
+                let ve2: u64 = match jvalue_end(b, i2) {
+                    .Some(e) => e,
+                    .None => return .None,
+                }
+                if idx == want {
+                    found2 = .Some((vs2, ve2))
+                    break
+                }
+                i2 = jskip_ws(b, ve2)
+                if i2 < n && b[i2] == 44u8 {
+                    i2 += 1u64
+                    idx += 1u64
+                    continue
+                }
+                return .None
+            }
+            let f2: (u64, u64) = match found2 {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            if last { return .Some(f2) }
+            cur = f2.0
+            if cur >= n || (b[cur] != 123u8 && b[cur] != 91u8) { return .None }
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+fn apply_json_set(text: str, key: str, value: std.json.Value, type_name: str) -> str fails { Oops } {
+    let (root, strict): (std.json.Value, bool) = parse_json_tolerant(text)?
+    if !root.is_object() {
+        fail Oops { msg: "top level is not a JSON object" }
+    }
+    let keys: Vec<str> = key.split(".")
+    let val: std.json.Value = convert_value(value, type_name)?
+    let exists: bool = json_path_exists(root.clone(), keys.clone(), 0u64)
+    if exists {
+        match json_find_span(text, keys.clone()) {
+            .Some(span) => {
+                let compact: str = val.encode()
+                let out: str = text[0..span.0].clone()
+                out.push(compact)
+                out.push(text[span.1..text.len()].clone())
+                return out
+            },
+            .None => {
+                if !strict {
+                    fail Oops { msg: "cannot set key in JSONC file: comments would be lost by a structured rewrite" }
+                }
+            },
+        }
+    } else if !strict {
+        fail Oops { msg: "cannot create key in JSONC file: comments would be lost by a structured rewrite" }
+    }
+    let newroot: std.json.Value = set_in(root, keys, 0u64, val)?
+    let out: str = pretty_of(newroot)
+    out.push("\n")
+    to_file_nl(out, dominant_crlf(text))
+}
+
+struct Op {
+    kind: str = "",
+    path: str = "",
+    old: str = "",
+    new: str = "",
+    has_old: bool = false,
+    has_new: bool = false,
+    old_file: str = "",
+    new_file: str = "",
+    count_spec: str = "1",
+    hash_prefix: str = "",
+    backup: bool = true,
+    sync: bool = true,
+    has_backup_field: bool = false,
+    has_sync_field: bool = false,
+    key: str = "",
+    has_key: bool = false,
+    value: std.json.Value = std.json.Value.Null,
+    type_name: str = "auto",
+    text: str = "",
+    has_text: bool = false,
+    from_file: str = "",
+    pattern: str = "",
+    files: Vec<str> = [],
+    head: i64 = 0,
+    has_head: bool = false,
+    tail: i64 = 0,
+    has_tail: bool = false,
+    lines: str = "",
+    has_lines: bool = false,
+    full: bool = false,
+    ignore_case: bool = false,
+    maxv: i64 = 200,
+    has_max: bool = false,
+    argv: Vec<str> = [],
+    has_argv: bool = false,
+    cmd: str = "",
+    has_cmd: bool = false,
+    timeout_sec: f64 = 120.0,
+    input: str = "",
+    has_input: bool = false,
+    cwd: str = "",
+    dry_run: bool = false,
+    echo_text: str = "",
+    to_path: str = "",
+    has_to_path: bool = false,
+}
+
+fn jpresent(v: std.json.Value, key: str) -> bool {
+    match jfield(v, key) {
+        .Some(x) => !(x is .Null),
+        .None => false,
+    }
+}
+
+fn jget_str_alias(v: std.json.Value, keys: Vec<str>) -> Option<str> {
+    for k in keys {
+        match jfield(v, k) {
+            .Some(x) => {
+                if !(x is .Null) {
+                    let s: str = jstr_of(x)
+                    if s.len() > 0u64 { return .Some(s) }
+                }
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
+fn jnum_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match jfield(v, key) {
+        .Some(x) => match x.as_i64() {
+            .Some(n) => .Some(n),
+            .None => match x.as_f64() {
+                .Some(f) => .Some(f.to_i64()),
+                .None => match x.as_str() {
+                    .Some(s) => parse_i64_loose(s),
+                    .None => .None,
+                },
+            },
+        },
+        .None => .None,
+    }
+}
+
+fn jstr_field(v: std.json.Value, key: str) -> str {
+    match jfield(v, key) {
+        .Some(x) => jstr_of(x),
+        .None => "",
+    }
+}
+
+fn list_of_strs(x: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match x {
+        .List { items } => {
+            for j in 0..items.len() {
+                out.push(jstr_of(items.get(j).clone()))
+            }
+        },
+        .Str { value } => out.push(value.clone()),
+        .Null | .Bool { .. } | .Number { .. } | .Object { .. } => (),
+    }
+    out
+}
+
+fn op_from_json(v: std.json.Value) -> Op {
+    let op: Op = Op {}
+    op.kind = match jget_str_alias(v, ["op", "kind"]) {
+        .Some(s) => s,
+        .None => "",
+    }
+    op.path = match jget_str_alias(v, ["path", "file"]) {
+        .Some(s) => s,
+        .None => "",
+    }
+    if jpresent(v, "old") {
+        op.old = jstr_field(v, "old")
+        op.has_old = true
+    }
+    if jpresent(v, "new") {
+        op.new = jstr_field(v, "new")
+        op.has_new = true
+    }
+    op.old_file = match jget_str_alias(v, ["old_file"]) {
+        .Some(s) => s,
+        .None => "",
+    }
+    op.new_file = match jget_str_alias(v, ["new_file"]) {
+        .Some(s) => s,
+        .None => "",
+    }
+    if jpresent(v, "count") {
+        op.count_spec = jstr_field(v, "count")
+    }
+    op.hash_prefix = match jget_str_alias(v, ["hash", "expect_hash", "expected_hash", "hash_prefix"]) {
+        .Some(s) => s,
+        .None => "",
+    }
+    let bk: Option<std.json.Value> = jfield(v, "backup")
+    if bk is .Some(bv) {
+        if !(bv is .Null) {
+            op.has_backup_field = true
+            match bv.as_bool() {
+                .Some(b) => {
+                    if !b { op.backup = false }
+                },
+                .None => (),
+            }
+        }
+    }
+    let sy: Option<std.json.Value> = jfield(v, "sync")
+    if sy is .Some(sv) {
+        if !(sv is .Null) {
+            op.has_sync_field = true
+            match sv.as_bool() {
+                .Some(b) => {
+                    if !b { op.sync = false }
+                },
+                .None => (),
+            }
+        }
+    }
+    if jpresent(v, "key") {
+        op.key = jstr_field(v, "key")
+        op.has_key = true
+    }
+    match jfield(v, "value") {
+        .Some(x) => op.value = x,
+        .None => (),
+    }
+    match jget_str_alias(v, ["type"]) {
+        .Some(s) => op.type_name = s,
+        .None => (),
+    }
+    if jpresent(v, "text") {
+        op.text = jstr_field(v, "text")
+        op.has_text = true
+    }
+    op.from_file = match jget_str_alias(v, ["from", "from_file"]) {
+        .Some(s) => s,
+        .None => "",
+    }
+    match jget_str_alias(v, ["to", "dest", "new_path", "destination"]) {
+        .Some(s) => {
+            op.to_path = s
+            op.has_to_path = true
+        },
+        .None => (),
+    }
+    op.pattern = match jget_str_alias(v, ["pattern"]) {
+        .Some(s) => s,
+        .None => "",
+    }
+    match jfield(v, "files") {
+        .Some(x) => op.files = list_of_strs(x),
+        .None => {
+            if op.path.len() > 0u64 {
+                op.files.push(op.path.clone())
+            }
+        },
+    }
+    match jnum_i64(v, "head") {
+        .Some(n) => {
+            op.head = n
+            op.has_head = true
+        },
+        .None => (),
+    }
+    match jnum_i64(v, "tail") {
+        .Some(n) => {
+            op.tail = n
+            op.has_tail = true
+        },
+        .None => (),
+    }
+    if jpresent(v, "lines") {
+        op.lines = jstr_field(v, "lines")
+        op.has_lines = true
+    }
+    match jfield(v, "full") {
+        .Some(x) => op.full = jtruthy(x),
+        .None => (),
+    }
+    for flag_key in ["ignore_case", "i", "case_insensitive"] {
+        match jfield(v, flag_key) {
+            .Some(x) => {
+                if jtruthy(x) { op.ignore_case = true }
+            },
+            .None => (),
+        }
+    }
+    match jnum_i64(v, "max") {
+        .Some(n) => {
+            op.maxv = n
+            op.has_max = true
+        },
+        .None => match jnum_i64(v, "max_matches") {
+            .Some(n) => {
+                op.maxv = n
+                op.has_max = true
+            },
+            .None => (),
+        },
+    }
+    match jfield(v, "argv") {
+        .Some(x) => {
+            if !(x is .Null) {
+                op.has_argv = true
+                op.argv = list_of_strs(x)
+            }
+        },
+        .None => (),
+    }
+    match jfield(v, "cmd") {
+        .Some(x) => {
+            if !(x is .Null) {
+                op.cmd = jstr_of(x)
+                op.has_cmd = true
+            }
+        },
+        .None => match jfield(v, "command") {
+            .Some(x) => {
+                if !(x is .Null) {
+                    op.cmd = jstr_of(x)
+                    op.has_cmd = true
+                }
+            },
+            .None => (),
+        },
+    }
+    match jfield(v, "timeout") {
+        .Some(x) => match x.as_f64() {
+            .Some(f) => op.timeout_sec = f,
+            .None => match x.as_str() {
+                .Some(s) => match parse_f64_loose(s) {
+                    .Some(f) => op.timeout_sec = f,
+                    .None => (),
+                },
+                .None => (),
+            },
+        },
+        .None => (),
+    }
+    if jpresent(v, "input") {
+        op.input = jstr_field(v, "input")
+        op.has_input = true
+    }
+    op.cwd = match jget_str_alias(v, ["cwd"]) {
+        .Some(s) => s,
+        .None => "",
+    }
+    match jfield(v, "dry_run") {
+        .Some(x) => {
+            if jtruthy(x) { op.dry_run = true }
+        },
+        .None => (),
+    }
+    match jfield(v, "dry-run") {
+        .Some(x) => {
+            if jtruthy(x) { op.dry_run = true }
+        },
+        .None => (),
+    }
+    if jpresent(v, "text") {
+        op.echo_text = jstr_field(v, "text")
+    } else if jpresent(v, "echo") {
+        op.echo_text = jstr_field(v, "echo")
+    } else if jpresent(v, "message") {
+        op.echo_text = jstr_field(v, "message")
+    }
+    op
+}
+
+fn frag_text(path: str) -> str needs { std.sys.Fs } fails { Oops } {
+    let raw: Vec<u8> = rd_bytes(path)?
+    let dec: Decoded = decode_raw(raw, path)?
+    dec.text
+}
+
+fn op_text(op: Op) -> str needs { std.sys.Fs } fails { Oops } {
+    if op.has_text { return op.text.clone() }
+    if op.from_file.len() > 0u64 { return frag_text(op.from_file)? }
+    fail Oops { msg: "missing text" }
+}
+
+fn split_lines_keep(text: str) -> Vec<str> {
+    let b: [u8] = text
+    let out: Vec<str> = Vec.new()
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let j: u64 = std.bytes.find_byte(b, i, n, 10u8)
+        if j >= n {
+            out.push(text[i..n].clone())
+            break
+        }
+        out.push(text[i..j + 1u64].clone())
+        i = j + 1u64
+    }
+    out
+}
+
+fn line_parts(line: str) -> (str, str) {
+    if line.ends_with("\r\n") {
+        let n: u64 = line.len()
+        (line[0..n - 2u64].clone(), "\r\n")
+    } else if line.ends_with("\n") {
+        let n: u64 = line.len()
+        (line[0..n - 1u64].clone(), "\n")
+    } else {
+        (line.clone(), "")
+    }
+}
+
+fn join_strs(parts: Vec<str>) -> str {
+    let out: str = ""
+    for p in parts {
+        out.push(p.clone())
+    }
+    out
+}
+
+fn segs_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn toml_unquote(seg: str) -> str {
+    let t: str = trim_owned(seg)
+    if t.len() >= 2u64 && t.starts_with("\"") && t.ends_with("\"") {
+        match (try std.json.Value.parse(t.clone())) {
+            .Ok(v) => match v {
+                .Str { value } => value.clone(),
+                .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => t[1..t.len() - 1u64].clone(),
+            },
+            .Err(_) => t[1..t.len() - 1u64].clone(),
+        }
+    } else if t.len() >= 2u64 && t.starts_with("'") && t.ends_with("'") {
+        t[1..t.len() - 1u64].clone()
+    } else {
+        t
+    }
+}
+
+fn toml_split_dotted(s: str) -> Vec<str> {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let parts: Vec<str> = Vec.new()
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let in_b: bool = false
+    let in_l: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if in_b {
+            cur.push_byte(c)
+            if c == 92u8 && i + 1u64 < n {
+                cur.push_byte(b[i + 1u64])
+                i += 2u64
+                continue
+            }
+            if c == 34u8 { in_b = false }
+        } else if in_l {
+            cur.push_byte(c)
+            if c == 39u8 { in_l = false }
+        } else if c == 34u8 {
+            in_b = true
+            cur.push_byte(c)
+        } else if c == 39u8 {
+            in_l = true
+            cur.push_byte(c)
+        } else if c == 46u8 {
+            parts.push(trim_owned(std.text.from_utf8_lossy(cur.view_of())))
+            cur.clear()
+        } else {
+            cur.push_byte(c)
+        }
+        i += 1u64
+    }
+    parts.push(trim_owned(std.text.from_utf8_lossy(cur.view_of())))
+    parts
+}
+
+fn toml_segments(s: str) -> Vec<str> {
+    let raw: Vec<str> = toml_split_dotted(s)
+    let out: Vec<str> = Vec.new()
+    for p in raw {
+        out.push(toml_unquote(p))
+    }
+    out
+}
+
+fn is_bare_key_byte(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 45u8
+}
+
+fn toml_render_key(seg: str) -> str {
+    let b: [u8] = seg
+    let bare: bool = b.len() > 0u64
+    for c in b {
+        if !is_bare_key_byte(c) { bare = false }
+    }
+    if bare { seg.clone() } else { json_quote(seg) }
+}
+
+fn toml_render_section(segs: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..segs.len() {
+        if i > 0u64 { out.push(".") }
+        out.push(toml_render_key(segs[i].clone()))
+    }
+    out
+}
+
+fn toml_serialize(v: std.json.Value) -> str fails { Oops } {
+    match v {
+        .Null => fail Oops { msg: "null has no TOML representation" },
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => value.text.clone(),
+        .Str { value } => json_quote(value),
+        .List { items } => {
+            let s: str = "["
+            for j in 0..items.len() {
+                if j > 0u64 { s.push(", ") }
+                s.push(toml_serialize(items.get(j).clone())?)
+            }
+            s.push("]")
+            s
+        },
+        .Object { keys: ks, values: vs } => {
+            let n: u64 = if ks.len() < vs.len() { ks.len() } else { vs.len() }
+            let s2: str = "{"
+            for j in 0..n {
+                if j > 0u64 { s2.push(", ") }
+                s2.push(toml_render_key(ks.get(j).clone()))
+                s2.push(" = ")
+                s2.push(toml_serialize(vs.get(j).clone())?)
+            }
+            s2.push("}")
+            s2
+        },
+    }
+}
+
+fn toml_key_parse(core: str, pos0: u64) -> Option<(Vec<str>, u64)> {
+    let b: [u8] = core
+    let n: u64 = b.len()
+    let pos: u64 = pos0
+    let segs: Vec<str> = Vec.new()
+    loop {
+        while pos < n && (b[pos] == 32u8 || b[pos] == 9u8) {
+            pos += 1u64
+        }
+        if pos >= n { return .None }
+        if b[pos] == 34u8 {
+            let start: u64 = pos
+            pos += 1u64
+            let closed: bool = false
+            while pos < n {
+                if b[pos] == 92u8 {
+                    pos += 2u64
+                    continue
+                }
+                if b[pos] == 34u8 {
+                    pos += 1u64
+                    closed = true
+                    break
+                }
+                pos += 1u64
+            }
+            if !closed { return .None }
+            let tok: str = core[start..pos].clone()
+            let seg: str = match (try std.json.Value.parse(tok)) {
+                .Ok(v) => match v {
+                    .Str { value } => value.clone(),
+                    .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => core[start + 1u64..pos - 1u64].clone(),
+                },
+                .Err(_) => core[start + 1u64..pos - 1u64].clone(),
+            }
+            segs.push(seg)
+        } else if b[pos] == 39u8 {
+            let start: u64 = pos
+            pos += 1u64
+            while pos < n && b[pos] != 39u8 {
+                pos += 1u64
+            }
+            if pos >= n { return .None }
+            segs.push(core[start + 1u64..pos].clone())
+            pos += 1u64
+        } else {
+            let start: u64 = pos
+            while pos < n && is_bare_key_byte(b[pos]) {
+                pos += 1u64
+            }
+            if pos == start { return .None }
+            segs.push(core[start..pos].clone())
+        }
+        while pos < n && (b[pos] == 32u8 || b[pos] == 9u8) {
+            pos += 1u64
+        }
+        if pos < n && b[pos] == 46u8 {
+            pos += 1u64
+            continue
+        }
+        break
+    }
+    .Some((segs, pos))
+}
+
+fn toml_value_end(core: str, start: u64) -> u64 {
+    let b: [u8] = core
+    let n: u64 = b.len()
+    let i: u64 = start
+    let in_str: u8 = 0u8
+    while i < n {
+        let c: u8 = b[i]
+        if in_str == 34u8 {
+            if c == 92u8 {
+                i += 2u64
+                continue
+            }
+            if c == 34u8 { in_str = 0u8 }
+            i += 1u64
+            continue
+        }
+        if in_str == 39u8 {
+            if c == 39u8 { in_str = 0u8 }
+            i += 1u64
+            continue
+        }
+        if c == 34u8 || c == 39u8 {
+            in_str = c
+        } else if c == 35u8 {
+            break
+        }
+        i += 1u64
+    }
+    let end: u64 = i
+    while end > start && (b[end - 1u64] == 32u8 || b[end - 1u64] == 9u8) {
+        end -= 1u64
+    }
+    end
+}
+
+fn apply_toml_set(text: str, key: str, value: std.json.Value, type_name: str) -> str fails { Oops } {
+    if key.len() == 0u64 {
+        fail Oops { msg: "toml-set needs key" }
+    }
+    let key_segs: Vec<str> = toml_segments(key)
+    let bad_key: bool = key_segs.len() == 0u64
+    for si in 0..key_segs.len() {
+        if key_segs[si].len() == 0u64 { bad_key = true }
+    }
+    if bad_key {
+        fail Oops { msg: "toml-set: invalid key '${key}'" }
+    }
+    let val: std.json.Value = convert_value(value, type_name)?
+    let serialized: str = toml_serialize(val)?
+    let target_section: Vec<str> = Vec.new()
+    for i in 0..key_segs.len() - 1u64 {
+        target_section.push(key_segs[i].clone())
+    }
+    let final_key: str = key_segs[key_segs.len() - 1u64].clone()
+    let nl: str = if text.len() == 0u64 { "\n" } else if dominant_crlf(text) { "\r\n" } else { "\n" }
+    let lines: Vec<str> = split_lines_keep(text)
+    let cores: Vec<str> = Vec.new()
+    let endings: Vec<str> = Vec.new()
+    for li in 0..lines.len() {
+        let ln: str = lines[li].clone()
+        let (c, e): (str, str) = line_parts(ln)
+        cores.push(c)
+        endings.push(e)
+    }
+    let h_idx: Vec<u64> = Vec.new()
+    let h_segs: Vec<Vec<str>> = Vec.new()
+    let h_arr: Vec<bool> = Vec.new()
+    let i_ok: Vec<bool> = Vec.new()
+    let i_sec: Vec<Vec<str>> = Vec.new()
+    let i_key: Vec<Vec<str>> = Vec.new()
+    let i_eq: Vec<u64> = Vec.new()
+    let cur_section: Vec<str> = Vec.new()
+    for idx in 0..cores.len() {
+        let core: str = cores[idx].clone()
+        let cb: [u8] = core
+        let stripped: str = trim_owned(core.clone())
+        if stripped.len() == 0u64 || stripped.starts_with("#") {
+            i_ok.push(false)
+            i_sec.push(cur_section.clone())
+            i_key.push(Vec.new())
+            i_eq.push(0u64)
+            continue
+        }
+        let lpos: u64 = 0u64
+        while lpos < cb.len() && (cb[lpos] == 32u8 || cb[lpos] == 9u8) {
+            lpos += 1u64
+        }
+        let rest: str = core[lpos..core.len()].clone()
+        let rb: [u8] = rest
+        let is_header: bool = false
+        if rest.starts_with("[[") {
+            let close_at: u64 = find_sub(rb, b"]]", 0u64)
+            if close_at < rb.len() {
+                let after: str = trim_owned(rest[close_at + 2u64..rest.len()].clone())
+                if after.len() == 0u64 || after.starts_with("#") {
+                    let segs2: Vec<str> = toml_segments(rest[2..close_at].clone())
+                    h_idx.push(idx)
+                    h_segs.push(segs2.clone())
+                    h_arr.push(true)
+                    cur_section = segs2
+                    is_header = true
+                }
+            }
+        } else if rest.starts_with("[") {
+            let close_at: u64 = std.bytes.find_byte(rb, 0u64, rb.len(), 93u8)
+            if close_at < rb.len() {
+                let after: str = trim_owned(rest[close_at + 1u64..rest.len()].clone())
+                if after.len() == 0u64 || after.starts_with("#") {
+                    let segs2: Vec<str> = toml_segments(rest[1..close_at].clone())
+                    h_idx.push(idx)
+                    h_segs.push(segs2.clone())
+                    h_arr.push(false)
+                    cur_section = segs2
+                    is_header = true
+                }
+            }
+        }
+        if is_header {
+            i_ok.push(false)
+            i_sec.push(cur_section.clone())
+            i_key.push(Vec.new())
+            i_eq.push(0u64)
+            continue
+        }
+        let ok: bool = false
+        let ksegs: Vec<str> = Vec.new()
+        let eqpos: u64 = 0u64
+        match toml_key_parse(core.clone(), lpos) {
+            .Some(pair) => {
+                let p: u64 = pair.1
+                while p < cb.len() && (cb[p] == 32u8 || cb[p] == 9u8) {
+                    p += 1u64
+                }
+                if p < cb.len() && cb[p] == 61u8 {
+                    ok = true
+                    ksegs = pair.0
+                    eqpos = p
+                }
+            },
+            .None => (),
+        }
+        i_ok.push(ok)
+        i_sec.push(cur_section.clone())
+        i_key.push(ksegs)
+        i_eq.push(eqpos)
+    }
+    if target_section.len() > 0u64 {
+        for h in 0..h_idx.len() {
+            if h_arr[h] && segs_eq(h_segs[h].clone(), target_section.clone()) {
+                fail Oops { msg: "toml-set: array table [[${toml_render_section(target_section.clone())}]] target is unsupported" }
+            }
+        }
+    }
+    for idx in 0..cores.len() {
+        if i_ok[idx] {
+            let full: Vec<str> = Vec.new()
+            for s in i_sec[idx].clone() {
+                full.push(s.clone())
+            }
+            for s in i_key[idx].clone() {
+                full.push(s.clone())
+            }
+            if segs_eq(full, key_segs.clone()) {
+                let core: str = cores[idx].clone()
+                let cb2: [u8] = core
+                let vstart: u64 = i_eq[idx] + 1u64
+                while vstart < cb2.len() && (cb2[vstart] == 32u8 || cb2[vstart] == 9u8) {
+                    vstart += 1u64
+                }
+                let vend: u64 = toml_value_end(core.clone(), vstart)
+                let nl2: str = core[0..vstart].clone()
+                nl2.push(serialized.clone())
+                nl2.push(core[vend..core.len()].clone())
+                nl2.push(endings[idx].clone())
+                lines[idx] = nl2
+                return join_strs(lines)
+            }
+        }
+    }
+    let insert_line: str = "${toml_render_key(final_key.clone())} = ${serialized}"
+    if target_section.len() > 0u64 {
+        let found_idx: Option<u64> = .None
+        for h in 0..h_idx.len() {
+            if !h_arr[h] && segs_eq(h_segs[h].clone(), target_section.clone()) {
+                found_idx = .Some(h_idx[h])
+                break
+            }
+        }
+        match found_idx {
+            .None => {
+                let prefix: str = join_strs(lines)
+                if prefix.len() > 0u64 && !prefix.ends_with("\n") {
+                    prefix.push(nl.clone())
+                }
+                prefix.push("[${toml_render_section(target_section.clone())}]")
+                prefix.push(nl.clone())
+                prefix.push(insert_line)
+                prefix.push(nl.clone())
+                return prefix
+            },
+            .Some(fi) => {
+                let boundary: u64 = lines.len()
+                for h in 0..h_idx.len() {
+                    if h_idx[h] > fi {
+                        boundary = h_idx[h]
+                        break
+                    }
+                }
+                if boundary > 0u64 && lines[boundary - 1u64].len() > 0u64 && !lines[boundary - 1u64].ends_with("\n") {
+                    let prev: str = lines[boundary - 1u64].clone()
+                    prev.push(nl.clone())
+                    lines[boundary - 1u64] = prev
+                }
+                let rebuilt: Vec<str> = Vec.new()
+                for i3 in 0..lines.len() {
+                    if i3 == boundary {
+                        let il: str = "${insert_line}${nl}"
+                        rebuilt.push(il)
+                    }
+                    rebuilt.push(lines[i3].clone())
+                }
+                if boundary >= lines.len() {
+                    let il2: str = "${insert_line}${nl}"
+                    rebuilt.push(il2)
+                }
+                return join_strs(rebuilt)
+            },
+        }
+    }
+    let boundary0: u64 = if h_idx.len() > 0u64 { h_idx[0] } else { lines.len() }
+    if boundary0 > 0u64 && lines[boundary0 - 1u64].len() > 0u64 && !lines[boundary0 - 1u64].ends_with("\n") {
+        let prev0: str = lines[boundary0 - 1u64].clone()
+        prev0.push(nl.clone())
+        lines[boundary0 - 1u64] = prev0
+    }
+    let rebuilt0: Vec<str> = Vec.new()
+    for i4 in 0..lines.len() {
+        if i4 == boundary0 {
+            let il3: str = "${insert_line}${nl}"
+            rebuilt0.push(il3)
+        }
+        rebuilt0.push(lines[i4].clone())
+    }
+    if boundary0 >= lines.len() {
+        let il4: str = "${insert_line}${nl}"
+        rebuilt0.push(il4)
+    }
+    join_strs(rebuilt0)
+}
+
+fn env_serialize(v: std.json.Value) -> str fails { Oops } {
+    let s: str = typed_str(v)
+    if s.contains("\n") || s.contains("\r") {
+        fail Oops { msg: "env-set: newline in value is not supported" }
+    }
+    let b: [u8] = s
+    let needs: bool = false
+    for c in b {
+        if c == 32u8 || c == 9u8 || c == 11u8 || c == 12u8 || c == 35u8 || c == 34u8 {
+            needs = true
+        }
+    }
+    if needs {
+        let esc: str = s.replace("\\", "\\\\")
+        let esc2: str = esc.replace("\"", "\\\"")
+        "\"${esc2}\""
+    } else {
+        s
+    }
+}
+
+fn env_value_end(core: str, start: u64) -> u64 {
+    let b: [u8] = core
+    let n: u64 = b.len()
+    if start < n && b[start] == 34u8 {
+        let i: u64 = start + 1u64
+        while i < n {
+            if b[i] == 92u8 {
+                i += 2u64
+                continue
+            }
+            if b[i] == 34u8 { return i + 1u64 }
+            i += 1u64
+        }
+        return n
+    }
+    if start < n && b[start] == 39u8 {
+        let i: u64 = start + 1u64
+        while i < n {
+            if b[i] == 39u8 { return i + 1u64 }
+            i += 1u64
+        }
+        return n
+    }
+    let i: u64 = start
+    while i < n {
+        if b[i] == 35u8 && i > start && (b[i - 1u64] == 32u8 || b[i - 1u64] == 9u8) {
+            let end: u64 = i
+            while end > start && (b[end - 1u64] == 32u8 || b[end - 1u64] == 9u8) {
+                end -= 1u64
+            }
+            return end
+        }
+        i += 1u64
+    }
+    n
+}
+
+fn apply_env_set(text: str, key: str, value: std.json.Value, type_name: str) -> str fails { Oops } {
+    if key.contains(".") {
+        fail Oops { msg: "env-set: key must be a variable name without dots" }
+    }
+    let kb: [u8] = key
+    let valid: bool = kb.len() > 0u64
+    if valid {
+        let c0: u8 = kb[0]
+        if !((c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8) || c0 == 95u8) {
+            valid = false
+        }
+        for c in kb {
+            if !is_bare_key_byte(c) { valid = false }
+        }
+    }
+    if !valid {
+        fail Oops { msg: "env-set: invalid variable name '${key}'" }
+    }
+    let val: std.json.Value = convert_value(value, type_name)?
+    let serialized: str = env_serialize(val)?
+    let nl: str = if text.len() == 0u64 { "\n" } else if dominant_crlf(text) { "\r\n" } else { "\n" }
+    let lines: Vec<str> = split_lines_keep(text)
+    for idx in 0..lines.len() {
+        let (core, ending): (str, str) = line_parts(lines[idx].clone())
+        let b: [u8] = core
+        let n: u64 = b.len()
+        let i: u64 = 0u64
+        while i < n && (b[i] == 32u8 || b[i] == 9u8) {
+            i += 1u64
+        }
+        if core[i..n].clone().starts_with("export") {
+            let after: u64 = i + 6u64
+            if after < n && (b[after] == 32u8 || b[after] == 9u8) {
+                i = after
+                while i < n && (b[i] == 32u8 || b[i] == 9u8) {
+                    i += 1u64
+                }
+            }
+        }
+        if i + kb.len() <= n && core[i..i + kb.len()].clone() == key {
+            let p: u64 = i + kb.len()
+            while p < n && (b[p] == 32u8 || b[p] == 9u8) {
+                p += 1u64
+            }
+            if p < n && b[p] == 61u8 {
+                let vstart: u64 = p + 1u64
+                while vstart < n && (b[vstart] == 32u8 || b[vstart] == 9u8) {
+                    vstart += 1u64
+                }
+                let vend: u64 = env_value_end(core.clone(), vstart)
+                let nl2: str = core[0..vstart].clone()
+                nl2.push(serialized.clone())
+                nl2.push(core[vend..n].clone())
+                nl2.push(ending)
+                lines[idx] = nl2
+                return join_strs(lines)
+            }
+        }
+    }
+    let prefix: str = join_strs(lines)
+    if prefix.len() > 0u64 && !prefix.ends_with("\n") {
+        prefix.push(nl.clone())
+    }
+    prefix.push("${key}=${serialized}")
+    prefix.push(nl.clone())
+    prefix
+}
+
+fn apply_to_state(mut st: FileState, op: Op) -> u64 needs { std.sys.Fs } fails { Oops } {
+    let kind: str = op.kind.clone()
+    if kind == "set" {
+        kind = "json-set"
+    }
+    if st.deleted || st.renamed_away {
+        fail Oops { msg: "${st.path}: file was deleted or renamed earlier in this batch" }
+    }
+    if kind != "replace" && kind != "json-set" && kind != "write" && kind != "append" && kind != "toml-set" && kind != "env-set" {
+        fail Oops { msg: "unknown op '${kind}'" }
+    }
+    if !op.backup { st.backup = false }
+    if !op.sync { st.sync = false }
+    check_op_hash(st, op)?
+    let crlf: bool = if st.current.len() == 0u64 { false } else { dominant_crlf(st.current) }
+    let found: u64 = 0u64
+    if kind == "write" {
+        let t: str = strip_feff(op_text(op)?)
+        st.current = to_file_nl(t, crlf)
+        st.inmem = true
+    } else if kind == "append" {
+        let t: str = to_file_nl(strip_feff(op_text(op)?), crlf)
+        st.current.push(t)
+        st.inmem = true
+    } else if kind == "replace" {
+        if !st.inmem {
+            fail Oops { msg: "${st.path}: file does not exist" }
+        }
+        let old_t: str = if op.has_old {
+            op.old.clone()
+        } else if op.old_file.len() > 0u64 {
+            frag_text(op.old_file)?
+        } else {
+            fail Oops { msg: "${st.path}: replace needs old and new" }
+        }
+        let new_t: str = if op.has_new {
+            op.new.clone()
+        } else if op.new_file.len() > 0u64 {
+            frag_text(op.new_file)?
+        } else {
+            fail Oops { msg: "${st.path}: replace needs old and new" }
+        }
+        let old_f: str = to_file_nl(old_t, crlf)
+        let new_f: str = to_file_nl(new_t, crlf)
+        let res = try {
+            let spec = parse_count_spec(op.count_spec)?
+            apply_replace_text(st.current, old_f, new_f, spec)?
+        }
+        match res {
+            .Ok(pair) => {
+                st.current = pair.0
+                found = pair.1
+            },
+            .Err(e) => fail Oops { msg: "${st.path}: ${e.msg}" },
+        }
+    } else if kind == "json-set" {
+        if !st.inmem {
+            fail Oops { msg: "${st.path}: file does not exist" }
+        }
+        if !op.has_key {
+            fail Oops { msg: "${st.path}: json-set needs key" }
+        }
+        match (try apply_json_set(st.current, op.key, op.value, op.type_name)) {
+            .Ok(t) => st.current = t,
+            .Err(e) => fail Oops { msg: "${st.path}: ${e.msg}" },
+        }
+    } else if kind == "toml-set" {
+        if !st.inmem {
+            fail Oops { msg: "${st.path}: file does not exist" }
+        }
+        if !op.has_key {
+            fail Oops { msg: "${st.path}: toml-set needs key" }
+        }
+        match (try apply_toml_set(st.current, op.key, op.value, op.type_name)) {
+            .Ok(t) => st.current = t,
+            .Err(e) => fail Oops { msg: "${st.path}: ${e.msg}" },
+        }
+    } else {
+        if !st.inmem {
+            fail Oops { msg: "${st.path}: file does not exist" }
+        }
+        if !op.has_key {
+            fail Oops { msg: "${st.path}: env-set needs key" }
+        }
+        match (try apply_env_set(st.current, op.key, op.value, op.type_name)) {
+            .Ok(t) => st.current = t,
+            .Err(e) => fail Oops { msg: "${st.path}: ${e.msg}" },
+        }
+    }
+    check_json_path(st.path, st.current)?
+    if st.enc is EncKind.Latin1 {
+        let _b: Vec<u8> = encode_text(st.current, EncKind.Latin1)?
+    }
+    found
+}
+
+fn core_file_op(op: Op) -> str needs { std.sys.Fs } fails { Oops } {
+    let kind: str = if op.kind == "set" { "json-set" } else { op.kind.clone() }
+    let path: str = if op.path.len() > 0u64 { op.path.clone() } else if kind == "rename" && op.from_file.len() > 0u64 { op.from_file.clone() } else { op.path.clone() }
+    if path.len() == 0u64 {
+        fail Oops { msg: "${kind}: missing file/path" }
+    }
+    if kind == "delete" || kind == "rename" {
+        let states: Map<str, FileState> = Map.new()
+        let order: Vec<str> = Vec.new()
+        let actions: Vec<BatchAction> = Vec.new()
+        let cli: BatchCli = BatchCli {}
+        let was_backup: bool = op.backup
+        let to_s: str = op.to_path.clone()
+        match (try batch_apply_one(mut states, mut order, mut actions, cli, op.clone())) {
+            .Ok(_) => (),
+            .Err(e) => fail Oops { msg: "${e.msg}; file untouched" },
+        }
+        execute_actions(actions)?
+        if kind == "delete" {
+            if was_backup {
+                "deleted ${path} (backup at ${path}.pre-edit.bak)"
+            } else {
+                "deleted ${path}"
+            }
+        } else {
+            "renamed ${path} -> ${to_s}"
+        }
+    } else {
+        let st: FileState = state_for(path)?
+        let found: u64 = apply_to_state(mut st, op)?
+        write_atomic(st.path.clone(), st.current.clone(), st.backup, st.sync, st.enc, st.orig_raw.clone(), st.existed)?
+    if kind == "write" {
+        let bytes: Vec<u8> = encode_text(st.current, st.enc)?
+        "written ${st.path} (${bytes.len()} bytes)"
+    } else if kind == "append" {
+        "appended ${st.path}"
+    } else if kind == "replace" {
+        "${found} replacement(s) in ${st.path}"
+    } else {
+        "set ${op.key} in ${st.path}"
+    }
+    }
+}
+
+fn parse_lines_spec(spec: str, total: u64) -> (u64, u64) fails { Oops } {
+    let b: [u8] = spec
+    let at: u64 = std.bytes.find_byte(b, 0u64, b.len(), 45u8)
+    let left: str = if at < b.len() { spec[0..at].clone() } else { spec.clone() }
+    let right: str = if at < b.len() { spec[at + 1u64..b.len()].clone() } else { "".clone() }
+    let lt: str = trim_owned(left)
+    let rt: str = trim_owned(right)
+    let start1: u64 = if lt.len() == 0u64 {
+        1u64
+    } else {
+        match parse_i64_loose(lt) {
+            .Some(n) => if n < 1i64 { 1u64 } else { n.to_u64() },
+            .None => fail Oops { msg: "invalid lines spec '${spec}'" },
+        }
+    }
+    let endv: u64 = if rt.len() == 0u64 {
+        total
+    } else {
+        match parse_i64_loose(rt) {
+            .Some(n) => if n < 0i64 { 0u64 } else { n.to_u64() },
+            .None => fail Oops { msg: "invalid lines spec '${spec}'" },
+        }
+    }
+    let s0: u64 = if start1 - 1u64 < total { start1 - 1u64 } else { total }
+    let e0: u64 = if endv < total { endv } else { total }
+    if e0 < s0 { (s0, s0) } else { (s0, e0) }
+}
+
+fn core_read(path: str, op: Op) -> (str, str, u64, u64) needs { std.sys.Fs } fails { Oops } {
+    let raw: Vec<u8> = rd_bytes(path)?
+    let sha: str = sha_hex(raw)
+    let rawlen: u64 = raw.len()
+    let dec: Decoded = decode_clean(raw, path)?
+    let ls: Vec<str> = split_lines(dec.text)
+    let total: u64 = ls.len()
+    let (s0, e0): (u64, u64) = if op.has_lines {
+        parse_lines_spec(op.lines, total)?
+    } else if op.has_head {
+        let h: u64 = if op.head <= 0i64 { 0u64 } else { op.head.to_u64() }
+        (0u64, if h < total { h } else { total })
+    } else if op.has_tail {
+        let t: u64 = if op.tail <= 0i64 { 0u64 } else { op.tail.to_u64() }
+        let back: u64 = if t < total { t } else { total }
+        (total - back, total)
+    } else {
+        (0u64, total)
+    }
+    let out: str = ""
+    let first: bool = true
+    for i in s0..e0 {
+        if !first { out.push("\n") }
+        first = false
+        let line: str = ls[i].clone()
+        if op.full {
+            out.push(line)
+        } else {
+            out.push(elide_line(line))
+        }
+    }
+    if !first { out.push("\n") }
+    (out, sha, rawlen, total)
+}
+
+fn core_hash(files: Vec<str>) -> str needs { std.sys.Fs } fails { Oops } {
+    let out: str = ""
+    let first: bool = true
+    for p0 in files {
+        let p: str = p0.clone()
+        let raw: Vec<u8> = rd_bytes(p)?
+        let h: str = sha_hex(raw)
+        if !first { out.push("\n") }
+        first = false
+        out.push("${h}  ${p}")
+    }
+    out
+}
+
+fn core_check(files: Vec<str>) -> (str, u64) needs { std.sys.Fs } {
+    let out: str = ""
+    let bad: u64 = 0u64
+    let first: bool = true
+    for p0 in files {
+        let p: str = p0.clone()
+        let raw_opt: Option<Vec<u8>> = match (try std.sys.Fs.read(p)) {
+            .Ok(b) => .Some(b),
+            .Err(e) => {
+                if !first { out.push("\n") }
+                first = false
+                bad += 1u64
+                out.push("${p}: ERROR $e")
+                .None
+            },
+        }
+        match raw_opt {
+            .Some(raw) => {
+                let bom: bool = has_any_bom(raw)
+                let enc: EncKind = sniff_enc(raw)
+                let text_opt: Option<str> = .None
+                let binary: bool = false
+                match (try decode_raw(raw, p)) {
+                    .Ok(d) => {
+                        if (enc is EncKind.Utf16Le || enc is EncKind.Utf16Be) && contains_nul_byte(d.text) {
+                            binary = true
+                        }
+                        text_opt = .Some(d.text)
+                    },
+                    .Err(_) => (),
+                }
+                if (enc is EncKind.Utf8) && has_nul_first(raw, 8192u64) {
+                    binary = true
+                }
+                let nl_crlf: bool = if text_opt is .Some(t) {
+                    t.contains("\r\n")
+                } else {
+                    let rb: [u8] = raw
+                    find_sub(rb, b"\r\n", 0u64) < rb.len()
+                }
+                let nl: str = if nl_crlf { "CRLF" } else { "LF" }
+                let js: str = "-"
+                if !(enc is EncKind.Latin1) && !binary && (text_opt is .Some(t2)) && ascii_lower(p).ends_with(".json") {
+                    match (try std.json.Value.parse(t2)) {
+                        .Ok(_) => js = "ok",
+                        .Err(_) => {
+                            js = "INVALID"
+                            bad += 1u64
+                        },
+                    }
+                }
+                if bom { bad += 1u64 }
+                let sha12: str = sha12_of(raw)
+                if !first { out.push("\n") }
+                first = false
+                out.push("${p}: bytes=${raw.len()} bom=${bom} nl=${nl} json=${js} sha256=${sha12}")
+            },
+            .None => (),
+        }
+    }
+    (out, bad)
+}
+
+struct LitPat {
+    needle: Vec<u32>,
+    fold: bool,
+    bol: bool,
+    eol: bool,
+    ascii_only: bool,
+}
+
+// A compiled program that is exactly [Bol?] Ch* [Eol?] Match is a literal
+// substring search; everything else stays on the general VM below.
+fn literal_of(rx: Regex) -> Option<LitPat> {
+    let n: u64 = rx.prog.len()
+    if n == 0u64 { return .None }
+    let bol: bool = false
+    let eol: bool = false
+    let first: RInstr = rx.prog[0u64]
+    match first {
+        RInstr.Bol { multi: m0 } => {
+            if m0 { return .None }
+            bol = true
+        },
+        _ => (),
+    }
+    let i: u64 = if bol { 1u64 } else { 0u64 }
+    let needle: Vec<u32> = Vec.new()
+    let fold: bool = false
+    let have_fold: bool = false
+    let match_done: bool = false
+    while i < n {
+        let ins: RInstr = rx.prog[i]
+        match ins {
+            RInstr.Ch { cp: c0, fold: f0 } => {
+                if have_fold && f0 != fold { return .None }
+                if !have_fold {
+                    fold = f0
+                    have_fold = true
+                }
+                needle.push(c0)
+                i += 1u64
+            },
+            RInstr.Eol { multi: m1 } => {
+                if m1 || eol { return .None }
+                if i + 1u64 >= n { return .None }
+                let nx: RInstr = rx.prog[i + 1u64]
+                match nx {
+                    RInstr.Match => {
+                        eol = true
+                        i += 1u64
+                    },
+                    _ => return .None,
+                }
+            },
+            RInstr.Match => {
+                if i + 1u64 != n { return .None }
+                match_done = true
+                i += 1u64
+            },
+            _ => return .None,
+        }
+    }
+    if !match_done { return .None }
+    let ascii_only: bool = true
+    for k in 0..needle.len() {
+        if needle[k] >= 128u32 { ascii_only = false }
+    }
+    .Some(LitPat { needle: needle, fold: fold, bol: bol, eol: eol, ascii_only: ascii_only })
+}
+
+fn utf8_of_cps(cps: Vec<u32>) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for idx in 0..cps.len() {
+        let cp: u32 = cps[idx]
+        if cp < 128u32 {
+            out.push_byte(cp.to_u8())
+        } else if cp < 2048u32 {
+            out.push_byte(0xC0u8 | (cp >> 6u32).to_u8())
+            out.push_byte(0x80u8 | (cp & 63u32).to_u8())
+        } else if cp < 65536u32 {
+            out.push_byte(0xE0u8 | (cp >> 12u32).to_u8())
+            out.push_byte(0x80u8 | ((cp >> 6u32) & 63u32).to_u8())
+            out.push_byte(0x80u8 | (cp & 63u32).to_u8())
+        } else {
+            out.push_byte(0xF0u8 | (cp >> 18u32).to_u8())
+            out.push_byte(0x80u8 | ((cp >> 12u32) & 63u32).to_u8())
+            out.push_byte(0x80u8 | ((cp >> 6u32) & 63u32).to_u8())
+            out.push_byte(0x80u8 | (cp & 63u32).to_u8())
+        }
+    }
+    out.into_vec()
+}
+
+fn ascii_lower_b(x: u8) -> u8 {
+    if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }
+}
+
+fn slice_eq_lit(b: [u8], s: u64, e: u64, ned: [u8], fold: bool) -> bool {
+    if e - s != ned.len() { return false }
+    for k in 0..ned.len() {
+        let hb: u8 = b[s + k]
+        let nb: u8 = ned[k]
+        if fold {
+            hb = ascii_lower_b(hb)
+            nb = ascii_lower_b(nb)
+        }
+        if hb != nb { return false }
+    }
+    true
+}
+
+fn slice_has_lit(b: [u8], s: u64, e: u64, ned: [u8], fold: bool) -> bool {
+    if ned.len() == 0u64 { return true }
+    if !fold { return std.bytes.find(b, s, e, ned) < e }
+    let llen: u64 = e - s
+    if llen < ned.len() { return false }
+    let last: u64 = e - ned.len()
+    let pos: u64 = s
+    while pos <= last {
+        if slice_eq_lit(b, pos, pos + ned.len(), ned, true) { return true }
+        pos += 1u64
+    }
+    false
+}
+
+fn lit_line_match(b: [u8], s: u64, e: u64, ned: [u8], fold: bool, bol: bool, eol: bool) -> bool {
+    if ned.len() == 0u64 {
+        if bol && eol { return e == s }
+        return true
+    }
+    let llen: u64 = e - s
+    if bol && eol { return slice_eq_lit(b, s, e, ned, fold) }
+    if bol {
+        if llen < ned.len() { return false }
+        return slice_eq_lit(b, s, s + ned.len(), ned, fold)
+    }
+    if eol {
+        if llen < ned.len() { return false }
+        return slice_eq_lit(b, e - ned.len(), e, ned, fold)
+    }
+    slice_has_lit(b, s, e, ned, fold)
+}
+
+fn line_bytes_str(b: [u8], s: u64, e: u64) -> str {
+    match (try std.text.from_utf8_slice(b[s..e])) {
+        .Ok(t) => t,
+        .Err(_) => std.text.from_utf8_lossy(b[s..e]),
+    }
+}
+
+// Byte-level literal-line scan mirroring split_lines segmentation; only hit
+// lines are materialized as strings.
+fn grep_lit_scan(raw: Vec<u8>, start0: u64, p: str, ned: Vec<u8>, fold: bool, bol: bool, eol: bool, has_cap: bool, cap: u64, count0: u64, full: bool) -> (str, u64, bool) {
+    let b: [u8] = raw
+    let n: u64 = b.len()
+    let frag: str = ""
+    let count: u64 = count0
+    let truncated: bool = false
+    if start0 >= n { return (frag, count, truncated) }
+    let ls: u64 = start0
+    let lineno: u64 = 1u64
+    loop {
+        if ls >= n { break }
+        let j: u64 = ls
+        while j < n && b[j] != 10u8 && b[j] != 13u8 {
+            j += 1u64
+        }
+        if lit_line_match(b, ls, j, ned, fold, bol, eol) {
+            if has_cap && count >= cap {
+                truncated = true
+            } else {
+                if count > 0u64 { frag.push("\n") }
+                let line_str: str = line_bytes_str(b, ls, j)
+                let content: str = if full { line_str.clone() } else { elide_line(line_str) }
+                frag.push("${p}:${lineno}:")
+                frag.push(content)
+                count += 1u64
+            }
+        }
+        if j >= n { break }
+        if b[j] == 13u8 && j + 1u64 < n && b[j + 1u64] == 10u8 {
+            j += 1u64
+        }
+        j += 1u64
+        ls = j
+        lineno += 1u64
+    }
+    (frag, count, truncated)
+}
+
+fn core_grep(pattern: str, files: Vec<str>, ignore_case: bool, maxv: i64, full: bool) -> (str, u64, bool, Vec<str>) needs { std.sys.Fs } fails { Oops } {
+    let rx: Regex = re_compile(pattern, ignore_case)?
+    let has_cap: bool = maxv > 0i64
+    let cap: u64 = if has_cap { maxv.to_u64() } else { 0u64 }
+    let lit: Option<LitPat> = literal_of(rx)
+    let lit_on: bool = false
+    let lit_bytes: Vec<u8> = Vec.new()
+    let lit_fold: bool = false
+    let lit_bol: bool = false
+    let lit_eol: bool = false
+    match lit {
+        .Some(lp) => {
+            if !lp.fold || lp.ascii_only {
+                lit_on = true
+                lit_bytes = utf8_of_cps(lp.needle)
+                lit_fold = lp.fold
+                lit_bol = lp.bol
+                lit_eol = lp.eol
+            }
+        },
+        .None => (),
+    }
+    let out: str = ""
+    let count: u64 = 0u64
+    let truncated: bool = false
+    let skipped: Vec<str> = Vec.new()
+    for p0 in files {
+        let p: str = p0.clone()
+        let raw_opt: Option<Vec<u8>> = match (try std.sys.Fs.read(p)) {
+            .Ok(b) => .Some(b),
+            .Err(_) => .None,
+        }
+        match raw_opt {
+            .Some(raw) => {
+                let enc: EncKind = sniff_enc(raw)
+                let text_opt: Option<str> = match enc {
+                    EncKind.Latin1 => .Some(latin1_decode(raw)),
+                    EncKind.Utf16Le | EncKind.Utf16Be => match (try decode_raw(raw, p)) {
+                        .Ok(d) => {
+                            if contains_nul_byte(d.text) {
+                                skipped.push(p.clone())
+                                .None
+                            } else {
+                                .Some(d.text)
+                            }
+                        },
+                        .Err(_) => {
+                            skipped.push(p.clone())
+                            .None
+                        },
+                    },
+                    EncKind.Utf8 => {
+                        if has_nul_first(raw, 8192u64) {
+                            skipped.push(p.clone())
+                            .None
+                        } else if lit_on {
+                            let start0: u64 = if has_utf8_bom(raw) { 3u64 } else { 0u64 }
+                            let (frag, ncount, ntrunc): (str, u64, bool) = grep_lit_scan(raw, start0, p, lit_bytes, lit_fold, lit_bol, lit_eol, has_cap, cap, count, full)
+                            out.push(frag)
+                            count = ncount
+                            if ntrunc { truncated = true }
+                            .None
+                        } else {
+                            match (try decode_raw(raw, p)) {
+                                .Ok(d) => .Some(d.text),
+                                .Err(e) => fail Oops { msg: e.msg },
+                            }
+                        }
+                    },
+                }
+                match text_opt {
+                    .Some(text) => {
+                        let ls: Vec<str> = split_lines(text)
+                        for i in 0..ls.len() {
+                            let line: str = ls[i].clone()
+                            if re_search(rx, line) {
+                                if has_cap && count >= cap {
+                                    truncated = true
+                                } else {
+                                    if count > 0u64 { out.push("\n") }
+                                    let content: str = if full { line.clone() } else { elide_line(line) }
+                                    out.push("${p}:${i + 1u64}:")
+                                    out.push(content)
+                                    count += 1u64
+                                }
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    (out, count, truncated, skipped)
+}
+
+fn core_run(op: Op) -> str needs { std.sys.Process } fails { Oops } {
+    let cmd: std.sys.Command = if op.has_argv && op.argv.len() > 0u64 {
+        let c: std.sys.Command = std.sys.command(op.argv[0u64])
+        for i in 1..op.argv.len() {
+            std.sys.arg(mut c, op.argv[i])
+        }
+        c
+    } else if op.has_cmd {
+        let c: std.sys.Command = std.sys.command("powershell")
+        std.sys.arg(mut c, "-NoProfile")
+        std.sys.arg(mut c, "-Command")
+        std.sys.arg(mut c, op.cmd)
+        c
+    } else {
+        fail Oops { msg: "run: needs argv or cmd" }
+    }
+    if op.cwd.len() > 0u64 {
+        std.sys.in_dir(mut cmd, op.cwd)
+    }
+    if op.timeout_sec > 0.0 {
+        let ns: u64 = (op.timeout_sec * 1000000000.0).to_u64()
+        std.sys.timeout(mut cmd, ns)
+    }
+    // Detached spawn_io skips the Job Object + IOCP association the default
+    // run_status path pays per child (~15ms on Windows measured); captured
+    // output, exit status, cwd, timeout, and DEVNULL/pipe stdin are unchanged.
+    // The cmd-string (PowerShell) path keeps the job path below: a detached
+    // PowerShell child produces no captured output (measured regression).
+    let use_detached: bool = op.has_argv && op.argv.len() > 0u64
+    let output: std.sys.Output = if use_detached {
+        let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+            stdin: if op.has_input { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null },
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            own_group: false,
+            reset_sigpipe: false,
+            detached: true,
+        }
+        let child: std.sys.IoChild = match (try std.sys.spawn_io(cmd, opts)) {
+            .Ok(c) => c,
+            .Err(e) => fail Oops { msg: "$e" },
+        }
+        if op.has_input {
+            let _w = try std.sys.IoChild.write_all(mut child, std.bytes.of_str(op.input))
+        }
+        match (try std.sys.IoChild.close(move child)) {
+            .Ok(o) => o,
+            .Err(e) => fail Oops { msg: "$e" },
+        }
+    } else if op.has_input {
+        let child2: std.sys.PipeChild = match (try std.sys.spawn_stdin(cmd)) {
+            .Ok(c) => c,
+            .Err(e) => fail Oops { msg: "$e" },
+        }
+        let _w2 = try std.sys.PipeChild.write_all(mut child2, std.bytes.of_str(op.input))
+        match (try std.sys.PipeChild.close(move child2)) {
+            .Ok(o) => o,
+            .Err(e) => fail Oops { msg: "$e" },
+        }
+    } else {
+        match (try std.sys.Process.run_status(cmd)) {
+            .Ok(o) => o,
+            .Err(e) => fail Oops { msg: "$e" },
+        }
+    }
+    let out: str = output.stdout.clone()
+    if output.stderr.len() > 0u64 {
+        if out.len() == 0u64 {
+            out = output.stderr.clone()
+        } else {
+            out.push("[stderr]\n")
+            out.push(output.stderr.clone())
+        }
+    }
+    if char_count(out) > 8000u64 {
+        let t: str = first_chars(out, 8000u64)
+        out = "${t}\n...[truncated]"
+    }
+    let (ok, disp): (bool, str) = match output.status {
+        .Code { code } => (code == 0u8, "${code.to_u64()}"),
+        .Signal { number } => (false, "-${number.to_u64()}"),
+        .Unknown => (false, "unknown"),
+    }
+    let trimmed: str = trim_owned(out)
+    if !ok {
+        fail Oops { msg: "exit ${disp}: ${trimmed}" }
+    }
+    if trimmed.len() == 0u64 { "exit 0 (no output)" } else { out }
+}
+
+// ---- regex (presence-only backtracking VM; RE2-subset syntax) ----
+
+@derive(Copy)
+enum RInstr {
+    Ch { cp: u32, fold: bool },
+    Any,
+    Class { idx: u64 },
+    Split { a: u64, b: u64 },
+    Jmp { x: u64 },
+    Bol { multi: bool },
+    Eol { multi: bool },
+    Wb { neg: bool },
+    Match,
+}
+
+struct RClass {
+    neg: bool,
+    fold: bool,
+    ranges: Vec<(u32, u32)>,
+}
+
+enum RNode {
+    Empty,
+    Ch { cp: u32, fold: bool },
+    Any,
+    Class { idx: u64 },
+    Bol { multi: bool },
+    Eol { multi: bool },
+    Wb { neg: bool },
+    Concat { items: Vec<RNode> },
+    Alt { branches: Vec<RNode> },
+    Star { items: Vec<RNode> },
+    Plus { items: Vec<RNode> },
+    Quest { items: Vec<RNode> },
+    Rep { items: Vec<RNode>, min: u64, has_max: bool, max: u64 },
+}
+
+struct Regex {
+    prog: Vec<RInstr>,
+    classes: Vec<RClass>,
+}
+
+struct RParser {
+    chars: Vec<u32>,
+    pos: u64,
+    fold: bool,
+    multi: bool,
+    classes: Vec<RClass>,
+}
+
+enum ClassEsc {
+    Cp(u32),
+    Ranges(Vec<(u32, u32)>),
+}
+
+fn is_ascii_alnum(cp: u32) -> bool {
+    (cp >= 48u32 && cp <= 57u32) || (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32)
+}
+
+fn cp_lower(cp: u32) -> u32 {
+    if cp >= 65u32 && cp <= 90u32 {
+        cp + 32u32
+    } else if cp >= 0xC0u32 && cp <= 0xDEu32 && cp != 0xD7u32 {
+        cp + 32u32
+    } else {
+        cp
+    }
+}
+
+fn cp_upper(cp: u32) -> u32 {
+    if cp >= 97u32 && cp <= 122u32 {
+        cp - 32u32
+    } else if cp >= 0xE0u32 && cp <= 0xFEu32 && cp != 0xF7u32 {
+        cp - 32u32
+    } else {
+        cp
+    }
+}
+
+fn char_eq(a: u32, b: u32, fold: bool) -> bool {
+    if a == b { return true }
+    if !fold { return false }
+    cp_lower(a) == cp_lower(b)
+}
+
+fn is_word_cp(cp: u32) -> bool {
+    (cp >= 48u32 && cp <= 57u32) || (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32) || cp == 95u32 || (cp >= 0xC0u32 && cp <= 0x24Fu32 && cp != 0xD7u32 && cp != 0xF7u32) || (cp >= 0x370u32 && cp <= 0x4FFu32)
+}
+
+fn cp_in(ranges: Vec<(u32, u32)>, cp: u32) -> bool {
+    for i in 0..ranges.len() {
+        let r: (u32, u32) = ranges[i]
+        if cp >= r.0 && cp <= r.1 { return true }
+    }
+    false
+}
+
+fn class_match(c: RClass, cp: u32) -> bool {
+    let m: bool = cp_in(c.ranges, cp)
+    if c.fold && !m {
+        m = cp_in(c.ranges, cp_lower(cp)) || cp_in(c.ranges, cp_upper(cp))
+    }
+    if c.neg { !m } else { m }
+}
+
+fn sort_ranges(v: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    let w: Vec<(u32, u32)> = v.clone()
+    let n: u64 = w.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && w[j - 1u64].0 > w[j].0 {
+            let tmp: (u32, u32) = w[j - 1u64]
+            w[j - 1u64] = w[j]
+            w[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    let out: Vec<(u32, u32)> = Vec.new()
+    for i2 in 0..n {
+        let r: (u32, u32) = w[i2]
+        if out.len() > 0u64 {
+            let last_i: u64 = out.len() - 1u64
+            let last: (u32, u32) = out[last_i]
+            if r.0 <= last.1 + 1u32 {
+                if r.1 > last.1 {
+                    out[last_i] = (last.0, r.1)
+                }
+                continue
+            }
+        }
+        out.push(r)
+    }
+    out
+}
+
+fn complement_ranges(ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    let sorted: Vec<(u32, u32)> = sort_ranges(ranges)
+    let out: Vec<(u32, u32)> = Vec.new()
+    let next: u32 = 0u32
+    for i in 0..sorted.len() {
+        let r: (u32, u32) = sorted[i]
+        if r.0 > next {
+            out.push((next, r.0 - 1u32))
+        }
+        if r.1 + 1u32 > next {
+            next = r.1 + 1u32
+        }
+        if next > 0x10FFFFu32 { break }
+    }
+    if next <= 0x10FFFFu32 {
+        out.push((next, 0x10FFFFu32))
+    }
+    out
+}
+
+fn digit_ranges() -> Vec<(u32, u32)> {
+    let v: Vec<(u32, u32)> = Vec.new()
+    v.push((48u32, 57u32))
+    v
+}
+
+fn word_ranges() -> Vec<(u32, u32)> {
+    let v: Vec<(u32, u32)> = Vec.new()
+    v.push((48u32, 57u32))
+    v.push((65u32, 90u32))
+    v.push((95u32, 95u32))
+    v.push((97u32, 122u32))
+    v.push((0xC0u32, 0xD6u32))
+    v.push((0xD8u32, 0xF6u32))
+    v.push((0xF8u32, 0xFFu32))
+    v.push((0x100u32, 0x17Fu32))
+    v.push((0x370u32, 0x3FFu32))
+    v.push((0x400u32, 0x4FFu32))
+    v
+}
+
+fn space_ranges() -> Vec<(u32, u32)> {
+    let v: Vec<(u32, u32)> = Vec.new()
+    v.push((9u32, 13u32))
+    v.push((32u32, 32u32))
+    v.push((0x85u32, 0x85u32))
+    v.push((0xA0u32, 0xA0u32))
+    v.push((0x1680u32, 0x1680u32))
+    v.push((0x2000u32, 0x200Au32))
+    v.push((0x2028u32, 0x2029u32))
+    v.push((0x202Fu32, 0x202Fu32))
+    v.push((0x205Fu32, 0x205Fu32))
+    v.push((0x3000u32, 0x3000u32))
+    v
+}
+
+fn rp_next(mut p: RParser) -> u32 {
+    let c: u32 = p.chars[p.pos]
+    p.pos += 1u64
+    c
+}
+
+fn read_hex(mut p: RParser, count: u64) -> u32 fails { Oops } {
+    let acc: u32 = 0u32
+    let k: u64 = 0u64
+    while k < count {
+        if p.pos >= p.chars.len() {
+            fail Oops { msg: "invalid pattern" }
+        }
+        let c: u32 = p.chars[p.pos]
+        let d: u32 = if c >= 48u32 && c <= 57u32 {
+            c - 48u32
+        } else if c >= 97u32 && c <= 102u32 {
+            c - 87u32
+        } else if c >= 65u32 && c <= 70u32 {
+            c - 55u32
+        } else {
+            fail Oops { msg: "invalid pattern" }
+        }
+        acc = acc * 16u32 + d
+        p.pos += 1u64
+        k += 1u64
+    }
+    acc
+}
+
+fn class_node(mut p: RParser, ranges: Vec<(u32, u32)>, neg: bool) -> RNode fails { Oops } {
+    if p.classes.len() > 1000u64 {
+        fail Oops { msg: "invalid pattern" }
+    }
+    let idx: u64 = p.classes.len()
+    p.classes.push(RClass { neg: neg, fold: p.fold, ranges: sort_ranges(ranges) })
+    RNode.Class { idx: idx }
+}
+
+fn parse_class_escape(mut p: RParser) -> ClassEsc fails { Oops } {
+    if p.pos >= p.chars.len() {
+        fail Oops { msg: "invalid pattern" }
+    }
+    let e: u32 = rp_next(mut p)
+    if e == 100u32 { return ClassEsc.Ranges(digit_ranges()) }
+    if e == 68u32 { return ClassEsc.Ranges(complement_ranges(digit_ranges())) }
+    if e == 119u32 { return ClassEsc.Ranges(word_ranges()) }
+    if e == 87u32 { return ClassEsc.Ranges(complement_ranges(word_ranges())) }
+    if e == 115u32 { return ClassEsc.Ranges(space_ranges()) }
+    if e == 83u32 { return ClassEsc.Ranges(complement_ranges(space_ranges())) }
+    if e == 110u32 { return ClassEsc.Cp(10u32) }
+    if e == 114u32 { return ClassEsc.Cp(13u32) }
+    if e == 116u32 { return ClassEsc.Cp(9u32) }
+    if e == 102u32 { return ClassEsc.Cp(12u32) }
+    if e == 118u32 { return ClassEsc.Cp(11u32) }
+    if e == 97u32 { return ClassEsc.Cp(7u32) }
+    if e == 98u32 { return ClassEsc.Cp(8u32) }
+    if e == 120u32 { return ClassEsc.Cp(read_hex(mut p, 2u64)?) }
+    if e == 117u32 { return ClassEsc.Cp(read_hex(mut p, 4u64)?) }
+    if e == 85u32 { return ClassEsc.Cp(read_hex(mut p, 8u64)?) }
+    if e >= 49u32 && e <= 57u32 {
+        fail Oops { msg: "unsupported regex construct: backreference" }
+    }
+    if e == 48u32 { return ClassEsc.Cp(0u32) }
+    if is_ascii_alnum(e) {
+        fail Oops { msg: "invalid pattern" }
+    }
+    ClassEsc.Cp(e)
+}
+
+fn parse_escape(mut p: RParser) -> RNode fails { Oops } {
+    if p.pos >= p.chars.len() {
+        fail Oops { msg: "invalid pattern" }
+    }
+    let e: u32 = rp_next(mut p)
+    if e == 100u32 { return class_node(mut p, digit_ranges(), false)? }
+    if e == 68u32 { return class_node(mut p, digit_ranges(), true)? }
+    if e == 119u32 { return class_node(mut p, word_ranges(), false)? }
+    if e == 87u32 { return class_node(mut p, word_ranges(), true)? }
+    if e == 115u32 { return class_node(mut p, space_ranges(), false)? }
+    if e == 83u32 { return class_node(mut p, space_ranges(), true)? }
+    if e == 98u32 { return RNode.Wb { neg: false } }
+    if e == 66u32 { return RNode.Wb { neg: true } }
+    if e == 65u32 { return RNode.Bol { multi: false } }
+    if e == 122u32 || e == 90u32 { return RNode.Eol { multi: false } }
+    if e == 110u32 { return RNode.Ch { cp: 10u32, fold: p.fold } }
+    if e == 114u32 { return RNode.Ch { cp: 13u32, fold: p.fold } }
+    if e == 116u32 { return RNode.Ch { cp: 9u32, fold: p.fold } }
+    if e == 102u32 { return RNode.Ch { cp: 12u32, fold: p.fold } }
+    if e == 118u32 { return RNode.Ch { cp: 11u32, fold: p.fold } }
+    if e == 97u32 { return RNode.Ch { cp: 7u32, fold: p.fold } }
+    if e == 120u32 { return RNode.Ch { cp: read_hex(mut p, 2u64)?, fold: p.fold } }
+    if e == 117u32 { return RNode.Ch { cp: read_hex(mut p, 4u64)?, fold: p.fold } }
+    if e == 85u32 { return RNode.Ch { cp: read_hex(mut p, 8u64)?, fold: p.fold } }
+    if e >= 49u32 && e <= 57u32 {
+        fail Oops { msg: "unsupported regex construct: backreference" }
+    }
+    if e == 48u32 { return RNode.Ch { cp: 0u32, fold: p.fold } }
+    if is_ascii_alnum(e) {
+        fail Oops { msg: "invalid pattern" }
+    }
+    RNode.Ch { cp: e, fold: p.fold }
+}
+
+fn parse_class(mut p: RParser) -> RNode fails { Oops } {
+    let neg: bool = false
+    if p.pos < p.chars.len() && p.chars[p.pos] == 94u32 {
+        neg = true
+        p.pos += 1u64
+    }
+    let ranges: Vec<(u32, u32)> = Vec.new()
+    let first: bool = true
+    loop {
+        if p.pos >= p.chars.len() {
+            fail Oops { msg: "invalid pattern" }
+        }
+        let c: u32 = p.chars[p.pos]
+        if c == 93u32 && !first {
+            p.pos += 1u64
+            break
+        }
+        first = false
+        let lo_opt: Option<u32> = if c == 92u32 {
+            p.pos += 1u64
+            match parse_class_escape(mut p)? {
+                .Cp(cp) => .Some(cp),
+                .Ranges(rs) => {
+                    for k in 0..rs.len() {
+                        ranges.push(rs[k])
+                    }
+                    .None
+                },
+            }
+        } else {
+            p.pos += 1u64
+            .Some(c)
+        }
+        if lo_opt is .Some(lo) {
+            if p.pos + 1u64 < p.chars.len() && p.chars[p.pos] == 45u32 && p.chars[p.pos + 1u64] != 93u32 {
+                p.pos += 1u64
+                let hi: u32 = if p.chars[p.pos] == 92u32 {
+                    p.pos += 1u64
+                    match parse_class_escape(mut p)? {
+                        .Cp(cp) => cp,
+                        .Ranges(_) => fail Oops { msg: "invalid pattern" },
+                    }
+                } else {
+                    let h: u32 = p.chars[p.pos]
+                    p.pos += 1u64
+                    h
+                }
+                if hi < lo {
+                    fail Oops { msg: "invalid pattern" }
+                }
+                ranges.push((lo, hi))
+            } else {
+                ranges.push((lo, lo))
+            }
+        }
+    }
+    class_node(mut p, ranges, neg)?
+}
+
+fn expect_rp(mut p: RParser) -> () fails { Oops } {
+    if p.pos < p.chars.len() && p.chars[p.pos] == 41u32 {
+        p.pos += 1u64
+        return ()
+    }
+    fail Oops { msg: "invalid pattern" }
+}
+
+fn skip_name(mut p: RParser) -> () fails { Oops } {
+    loop {
+        if p.pos >= p.chars.len() {
+            fail Oops { msg: "invalid pattern" }
+        }
+        let c: u32 = rp_next(mut p)
+        if c == 62u32 { return () }
+    }
+}
+
+fn parse_group_q(mut p: RParser) -> RNode fails { Oops } {
+    if p.pos >= p.chars.len() {
+        fail Oops { msg: "invalid pattern" }
+    }
+    let c: u32 = p.chars[p.pos]
+    if c == 58u32 {
+        p.pos += 1u64
+        let n: RNode = parse_alt(mut p)?
+        expect_rp(mut p)?
+        return n
+    }
+    if c == 61u32 || c == 33u32 {
+        fail Oops { msg: "unsupported regex construct: lookahead" }
+    }
+    if c == 60u32 {
+        if p.pos + 1u64 < p.chars.len() && (p.chars[p.pos + 1u64] == 61u32 || p.chars[p.pos + 1u64] == 33u32) {
+            fail Oops { msg: "unsupported regex construct: lookbehind" }
+        }
+        p.pos += 1u64
+        skip_name(mut p)?
+        let n: RNode = parse_alt(mut p)?
+        expect_rp(mut p)?
+        return n
+    }
+    if c == 80u32 {
+        if p.pos + 1u64 < p.chars.len() && p.chars[p.pos + 1u64] == 60u32 {
+            p.pos += 2u64
+            skip_name(mut p)?
+            let n: RNode = parse_alt(mut p)?
+            expect_rp(mut p)?
+            return n
+        }
+        fail Oops { msg: "invalid pattern" }
+    }
+    if c == 35u32 {
+        p.pos += 1u64
+        loop {
+            if p.pos >= p.chars.len() {
+                fail Oops { msg: "invalid pattern" }
+            }
+            let ch: u32 = rp_next(mut p)
+            if ch == 41u32 { return RNode.Empty }
+        }
+    }
+    let save_fold: bool = p.fold
+    let save_multi: bool = p.multi
+    let negate: bool = false
+    loop {
+        if p.pos >= p.chars.len() {
+            fail Oops { msg: "invalid pattern" }
+        }
+        let ch: u32 = p.chars[p.pos]
+        if ch == 58u32 {
+            p.pos += 1u64
+            let n: RNode = parse_alt(mut p)?
+            expect_rp(mut p)?
+            p.fold = save_fold
+            p.multi = save_multi
+            return n
+        }
+        if ch == 41u32 {
+            p.pos += 1u64
+            return RNode.Empty
+        }
+        if ch == 45u32 {
+            negate = true
+            p.pos += 1u64
+            continue
+        }
+        if ch == 105u32 {
+            p.fold = !negate
+            p.pos += 1u64
+            continue
+        }
+        if ch == 109u32 {
+            p.multi = !negate
+            p.pos += 1u64
+            continue
+        }
+        if ch == 115u32 || ch == 120u32 || ch == 85u32 || ch == 82u32 || ch == 117u32 || ch == 76u32 {
+            p.pos += 1u64
+            continue
+        }
+        fail Oops { msg: "invalid pattern" }
+    }
+}
+
+fn parse_atom(mut p: RParser) -> RNode fails { Oops } {
+    if p.pos >= p.chars.len() {
+        fail Oops { msg: "invalid pattern" }
+    }
+    let c: u32 = rp_next(mut p)
+    if c == 40u32 {
+        if p.pos < p.chars.len() && p.chars[p.pos] == 63u32 {
+            p.pos += 1u64
+            return parse_group_q(mut p)?
+        }
+        let n: RNode = parse_alt(mut p)?
+        expect_rp(mut p)?
+        return n
+    }
+    if c == 91u32 { return parse_class(mut p)? }
+    if c == 46u32 { return RNode.Any }
+    if c == 94u32 { return RNode.Bol { multi: p.multi } }
+    if c == 36u32 { return RNode.Eol { multi: p.multi } }
+    if c == 92u32 { return parse_escape(mut p)? }
+    if c == 42u32 || c == 43u32 || c == 63u32 {
+        fail Oops { msg: "invalid pattern" }
+    }
+    RNode.Ch { cp: c, fold: p.fold }
+}
+
+fn try_bounds(p: RParser) -> Option<(u64, u64, u64, bool)> {
+    let n: u64 = p.chars.len()
+    let i: u64 = p.pos + 1u64
+    let min_s: u64 = 0u64
+    let min_has: bool = false
+    while i < n && p.chars[i] >= 48u32 && p.chars[i] <= 57u32 {
+        min_s = min_s * 10u64 + (p.chars[i] - 48u32).to_u64()
+        min_has = true
+        i += 1u64
+        if min_s > 100000u64 { return .None }
+    }
+    let has_max: bool = true
+    let max_v: u64 = min_s
+    if i < n && p.chars[i] == 44u32 {
+        i += 1u64
+        let mx: u64 = 0u64
+        let mx_has: bool = false
+        while i < n && p.chars[i] >= 48u32 && p.chars[i] <= 57u32 {
+            mx = mx * 10u64 + (p.chars[i] - 48u32).to_u64()
+            mx_has = true
+            i += 1u64
+            if mx > 100000u64 { return .None }
+        }
+        if mx_has {
+            max_v = mx
+        } else {
+            has_max = false
+            max_v = 0u64
+        }
+    }
+    if i < n && p.chars[i] == 125u32 {
+        i += 1u64
+        .Some((min_s, max_v, i, has_max))
+    } else {
+        .None
+    }
+}
+
+fn skip_lazy(mut p: RParser) {
+    if p.pos < p.chars.len() && (p.chars[p.pos] == 63u32 || p.chars[p.pos] == 43u32) {
+        p.pos += 1u64
+    }
+}
+
+fn wrap_node(kind: u64, move atom: RNode) -> RNode {
+    let v: Vec<RNode> = Vec.new()
+    v.push(atom)
+    if kind == 0u64 {
+        RNode.Star { items: v }
+    } else if kind == 1u64 {
+        RNode.Plus { items: v }
+    } else {
+        RNode.Quest { items: v }
+    }
+}
+
+fn parse_repeat(mut p: RParser, move cur: RNode) -> RNode fails { Oops } {
+    loop {
+        if p.pos >= p.chars.len() { break }
+        let c: u32 = p.chars[p.pos]
+        if c == 42u32 {
+            p.pos += 1u64
+            skip_lazy(mut p)
+            cur = wrap_node(0u64, move cur)
+        } else if c == 43u32 {
+            p.pos += 1u64
+            skip_lazy(mut p)
+            cur = wrap_node(1u64, move cur)
+        } else if c == 63u32 {
+            p.pos += 1u64
+            skip_lazy(mut p)
+            cur = wrap_node(2u64, move cur)
+        } else if c == 123u32 {
+            match try_bounds(p) {
+                .Some(bd) => {
+                    p.pos = bd.2
+                    if bd.3 && bd.0 > bd.1 {
+                        fail Oops { msg: "invalid pattern" }
+                    }
+                    let v: Vec<RNode> = Vec.new()
+                    v.push(cur)
+                    cur = RNode.Rep { items: v, min: bd.0, has_max: bd.3, max: bd.1 }
+                    skip_lazy(mut p)
+                },
+                .None => break,
+            }
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+fn parse_concat(mut p: RParser) -> RNode fails { Oops } {
+    let items: Vec<RNode> = Vec.new()
+    while p.pos < p.chars.len() {
+        let c: u32 = p.chars[p.pos]
+        if c == 124u32 || c == 41u32 { break }
+        let atom: RNode = parse_atom(mut p)?
+        items.push(parse_repeat(mut p, move atom)?)
+    }
+    RNode.Concat { items: items }
+}
+
+fn parse_alt(mut p: RParser) -> RNode fails { Oops } {
+    let branches: Vec<RNode> = Vec.new()
+    branches.push(parse_concat(mut p)?)
+    while p.pos < p.chars.len() && p.chars[p.pos] == 124u32 {
+        p.pos += 1u64
+        branches.push(parse_concat(mut p)?)
+    }
+    RNode.Alt { branches: branches }
+}
+
+fn emit_node(node: RNode, mut prog: Vec<RInstr>) -> () fails { Oops } {
+    if prog.len() > 20000u64 {
+        fail Oops { msg: "invalid pattern" }
+    }
+    match node {
+        .Empty => (),
+        .Ch { cp, fold } => prog.push(RInstr.Ch { cp: cp, fold: fold }),
+        .Any => prog.push(RInstr.Any),
+        .Class { idx } => prog.push(RInstr.Class { idx: idx }),
+        .Bol { multi } => prog.push(RInstr.Bol { multi: multi }),
+        .Eol { multi } => prog.push(RInstr.Eol { multi: multi }),
+        .Wb { neg } => prog.push(RInstr.Wb { neg: neg }),
+        .Concat { items } => {
+            for it in items {
+                emit_node(it, mut prog)?
+            }
+        },
+        .Alt { branches } => emit_alt(branches, 0u64, mut prog)?,
+        .Star { items } => {
+            let split_idx: u64 = prog.len()
+            prog.push(RInstr.Split { a: 0u64, b: 0u64 })
+            let body: u64 = prog.len()
+            for it in items {
+                emit_node(it, mut prog)?
+            }
+            prog.push(RInstr.Jmp { x: split_idx })
+            let after: u64 = prog.len()
+            prog[split_idx] = RInstr.Split { a: body, b: after }
+        },
+        .Plus { items } => {
+            let body: u64 = prog.len()
+            for it in items {
+                emit_node(it, mut prog)?
+            }
+            let split_idx: u64 = prog.len()
+            prog.push(RInstr.Split { a: body, b: split_idx + 1u64 })
+        },
+        .Quest { items } => {
+            let split_idx: u64 = prog.len()
+            prog.push(RInstr.Split { a: 0u64, b: 0u64 })
+            let body: u64 = prog.len()
+            for it in items {
+                emit_node(it, mut prog)?
+            }
+            let after: u64 = prog.len()
+            prog[split_idx] = RInstr.Split { a: body, b: after }
+        },
+        .Rep { items, min, has_max, max } => {
+            let k0: u64 = 0u64
+            while k0 < min {
+                for it in items {
+                    emit_node(it, mut prog)?
+                }
+                k0 += 1u64
+            }
+            if has_max {
+                let k: u64 = min
+                while k < max {
+                    let split_idx: u64 = prog.len()
+                    prog.push(RInstr.Split { a: 0u64, b: 0u64 })
+                    let body: u64 = prog.len()
+                    for it in items {
+                        emit_node(it, mut prog)?
+                    }
+                    let after: u64 = prog.len()
+                    prog[split_idx] = RInstr.Split { a: body, b: after }
+                    k += 1u64
+                }
+            } else {
+                let split_idx: u64 = prog.len()
+                prog.push(RInstr.Split { a: 0u64, b: 0u64 })
+                let body: u64 = prog.len()
+                for it in items {
+                    emit_node(it, mut prog)?
+                }
+                prog.push(RInstr.Jmp { x: split_idx })
+                let after: u64 = prog.len()
+                prog[split_idx] = RInstr.Split { a: body, b: after }
+            }
+        },
+    }
+}
+
+fn emit_alt(branches: Vec<RNode>, idx: u64, mut prog: Vec<RInstr>) -> () fails { Oops } {
+    if idx + 1u64 >= branches.len() {
+        emit_node(branches[idx], mut prog)?
+        return ()
+    }
+    let split_idx: u64 = prog.len()
+    prog.push(RInstr.Split { a: 0u64, b: 0u64 })
+    let body: u64 = prog.len()
+    emit_node(branches[idx], mut prog)?
+    let jmp_idx: u64 = prog.len()
+    prog.push(RInstr.Jmp { x: 0u64 })
+    let next_pc: u64 = prog.len()
+    prog[split_idx] = RInstr.Split { a: body, b: next_pc }
+    emit_alt(branches, idx + 1u64, mut prog)?
+    let after: u64 = prog.len()
+    prog[jmp_idx] = RInstr.Jmp { x: after }
+    ()
+}
+
+fn re_compile(pattern: str, ignore_case: bool) -> Regex fails { Oops } {
+    let p: RParser = RParser { chars: chars_of(pattern), pos: 0u64, fold: ignore_case, multi: false, classes: Vec.new() }
+    let node: RNode = parse_alt(mut p)?
+    if p.pos < p.chars.len() {
+        fail Oops { msg: "invalid pattern" }
+    }
+    let prog: Vec<RInstr> = Vec.new()
+    emit_node(node, mut prog)?
+    prog.push(RInstr.Match)
+    Regex { prog: prog, classes: p.classes }
+}
+
+struct Memo {
+    visiting: Vec<(u64, u64)>,
+    failed: Vec<(u64, u64)>,
+}
+
+fn memo_has(memo: Vec<(u64, u64)>, pc: u64, pos: u64) -> bool {
+    for i in 0..memo.len() {
+        let e: (u64, u64) = memo[i]
+        if e.0 == pc && e.1 == pos { return true }
+    }
+    false
+}
+
+fn memo_without(memo: Vec<(u64, u64)>, pc: u64, pos: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    for i in 0..memo.len() {
+        let e: (u64, u64) = memo[i]
+        if !(e.0 == pc && e.1 == pos) {
+            out.push(e)
+        }
+    }
+    out
+}
+
+fn memo_mark(memo: std.sync.Mutex<Memo>, pc: u64, pos: u64) {
+    memo.with { mut m => m.visiting.push((pc, pos)) }
+}
+
+fn memo_finish(mut m: Memo, pc: u64, pos: u64, r: bool) {
+    m.visiting = memo_without(m.visiting, pc, pos)
+    if !r {
+        m.failed.push((pc, pos))
+    }
+}
+
+fn memo_done(memo: std.sync.Mutex<Memo>, pc: u64, pos: u64, r: bool) {
+    memo.with { mut m => memo_finish(mut m, pc, pos, r) }
+}
+
+fn re_at(prog: Vec<RInstr>, classes: Vec<RClass>, text: Vec<u32>, pc: u64, pos: u64, memo: std.sync.Mutex<Memo>) -> bool {
+    let seen: (bool, bool) = memo.with { mut m => (memo_has(m.failed, pc, pos), memo_has(m.visiting, pc, pos)) }
+    if seen.0 || seen.1 { return false }
+    memo_mark(memo, pc, pos)
+    let instr: RInstr = prog[pc]
+    let r: bool = match instr {
+        RInstr.Match => true,
+        RInstr.Ch { cp: icp, fold: ifold } => {
+            if pos < text.len() && char_eq(text[pos], icp, ifold) {
+                re_at(prog, classes, text, pc + 1u64, pos + 1u64, memo)
+            } else {
+                false
+            }
+        },
+        RInstr.Any => {
+            if pos < text.len() && text[pos] != 10u32 {
+                re_at(prog, classes, text, pc + 1u64, pos + 1u64, memo)
+            } else {
+                false
+            }
+        },
+        RInstr.Class { idx } => {
+            if pos < text.len() && class_match(classes[idx], text[pos]) {
+                re_at(prog, classes, text, pc + 1u64, pos + 1u64, memo)
+            } else {
+                false
+            }
+        },
+        RInstr.Split { a, b } => re_at(prog, classes, text, a, pos, memo) || re_at(prog, classes, text, b, pos, memo),
+        RInstr.Jmp { x } => re_at(prog, classes, text, x, pos, memo),
+        RInstr.Bol { multi } => {
+            let ok_b: bool = if pos == 0u64 {
+                true
+            } else if multi {
+                text[pos - 1u64] == 10u32
+            } else {
+                false
+            }
+            if ok_b {
+                re_at(prog, classes, text, pc + 1u64, pos, memo)
+            } else {
+                false
+            }
+        },
+        RInstr.Eol { multi } => {
+            let ok_e: bool = if pos == text.len() {
+                true
+            } else if multi {
+                text[pos] == 10u32
+            } else {
+                false
+            }
+            if ok_e {
+                re_at(prog, classes, text, pc + 1u64, pos, memo)
+            } else {
+                false
+            }
+        },
+        RInstr.Wb { neg } => {
+            let before: bool = if pos == 0u64 { false } else { is_word_cp(text[pos - 1u64]) }
+            let after: bool = if pos < text.len() { is_word_cp(text[pos]) } else { false }
+            let wb: bool = if before != after { !neg } else { neg }
+            if wb {
+                re_at(prog, classes, text, pc + 1u64, pos, memo)
+            } else {
+                false
+            }
+        },
+    }
+    memo_done(memo, pc, pos, r)
+    r
+}
+
+fn re_search(rx: Regex, line: str) -> bool {
+    let text: Vec<u32> = chars_of(line)
+    let memo: std.sync.Mutex<Memo> = std.sync.Mutex.new(Memo { visiting: Vec.new(), failed: Vec.new() })
+    let found: bool = false
+    for start in 0..text.len() + 1u64 {
+        if re_at(rx.prog, rx.classes, text, 0u64, start, memo) {
+            found = true
+            break
+        }
+    }
+    let _m = std.sync.Mutex.into_inner(move memo)
+    found
+}
+
+// ---- unified diff (LCS, 3 lines of context) ----
+
+@derive(Copy)
+struct DiffOp {
+    tag: u8,
+    ai: u64,
+    bj: u64,
+}
+
+fn fmt_range(start0: u64, count: u64) -> str {
+    if count == 1u64 {
+        "${start0 + 1u64}"
+    } else if count == 0u64 {
+        "${start0},0"
+    } else {
+        "${start0 + 1u64},${count}"
+    }
+}
+
+fn has_trailing_nl(text: str) -> bool {
+    if text.len() == 0u64 { return true }
+    let b: [u8] = text
+    b[b.len() - 1u64] == 10u8
+}
+
+// Per-line flag parallel to split_lines: true when the line's terminator
+// was CRLF. Diffs are LF-terminated with the CR retained on such lines,
+// which is the byte shape git itself emits (and git apply accepts).
+fn line_cr_flags(text: str) -> Vec<bool> {
+    let b: [u8] = text
+    let n: u64 = b.len()
+    let out: Vec<bool> = Vec.new()
+    let i: u64 = 0u64
+    let start: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c == 10u8 || c == 13u8 {
+            let crlf: bool = c == 13u8 && i + 1u64 < n && b[i + 1u64] == 10u8
+            out.push(crlf)
+            if crlf {
+                i += 1u64
+            }
+            i += 1u64
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if start < n {
+        out.push(false)
+    }
+    out
+}
+
+fn unified_diff(path: str, old: str, new: str, full: bool) -> str {
+    if old == new { return "" }
+    let a: Vec<str> = split_lines(old)
+    let b: Vec<str> = split_lines(new)
+    let n: u64 = a.len()
+    let m: u64 = b.len()
+    let a_cr: Vec<bool> = line_cr_flags(old)
+    let b_cr: Vec<bool> = line_cr_flags(new)
+    let old_has_nl: bool = has_trailing_nl(old)
+    let new_has_nl: bool = has_trailing_nl(new)
+    let ops: Vec<DiffOp> = Vec.new()
+    let lines_equal: bool = n == m
+    if lines_equal {
+        for i in 0..n {
+            if a[i] != b[i] { lines_equal = false }
+        }
+    }
+    let only_nl_change: bool = lines_equal && old_has_nl != new_has_nl && n > 0u64
+    if lines_equal && !only_nl_change { return "" }
+    if only_nl_change {
+        for i in 0..n - 1u64 {
+            ops.push(DiffOp { tag: 0u8, ai: i, bj: i })
+        }
+        ops.push(DiffOp { tag: 1u8, ai: n - 1u64, bj: 0u64 })
+        ops.push(DiffOp { tag: 2u8, ai: 0u64, bj: n - 1u64 })
+    } else if (n + 1u64) * (m + 1u64) > 16000000u64 {
+        for i in 0..n {
+            ops.push(DiffOp { tag: 1u8, ai: i, bj: 0u64 })
+        }
+        for j in 0..m {
+            ops.push(DiffOp { tag: 2u8, ai: 0u64, bj: j })
+        }
+    } else {
+        let w: u64 = m + 1u64
+        let dp: Vec<u64> = Vec.new()
+        for _i in 0..(n + 1u64) * w {
+            dp.push(0u64)
+        }
+        let i: u64 = n
+        while i > 0u64 {
+            i -= 1u64
+            let j: u64 = m
+            while j > 0u64 {
+                j -= 1u64
+                let v: u64 = if a[i] == b[j] {
+                    dp[(i + 1u64) * w + j + 1u64] + 1u64
+                } else if dp[(i + 1u64) * w + j] >= dp[i * w + j + 1u64] {
+                    dp[(i + 1u64) * w + j]
+                } else {
+                    dp[i * w + j + 1u64]
+                }
+                dp[i * w + j] = v
+            }
+        }
+        let i2: u64 = 0u64
+        let j2: u64 = 0u64
+        while i2 < n || j2 < m {
+            if i2 < n && j2 < m && a[i2] == b[j2] {
+                ops.push(DiffOp { tag: 0u8, ai: i2, bj: j2 })
+                i2 += 1u64
+                j2 += 1u64
+            } else if j2 < m && (i2 >= n || dp[i2 * w + j2 + 1u64] > dp[(i2 + 1u64) * w + j2]) {
+                ops.push(DiffOp { tag: 2u8, ai: i2, bj: j2 })
+                j2 += 1u64
+            } else {
+                ops.push(DiffOp { tag: 1u8, ai: i2, bj: j2 })
+                i2 += 1u64
+            }
+        }
+    }
+    let changes: Vec<u64> = Vec.new()
+    for i in 0..ops.len() {
+        if ops[i].tag != 0u8 {
+            changes.push(i)
+        }
+    }
+    if changes.len() == 0u64 { return "" }
+    let out: str = "--- ${path}\n+++ ${path}\n"
+    let g: u64 = 0u64
+    while g < changes.len() {
+        let g_end: u64 = g
+        while g_end + 1u64 < changes.len() && changes[g_end + 1u64] - changes[g_end] - 1u64 <= 6u64 {
+            g_end += 1u64
+        }
+        let first_ch: u64 = changes[g]
+        let last_ch: u64 = changes[g_end]
+        let op_from: u64 = if first_ch > 3u64 { first_ch - 3u64 } else { 0u64 }
+        let op_to: u64 = if last_ch + 3u64 < ops.len() { last_ch + 3u64 } else { ops.len() - 1u64 }
+        let a_start: u64 = 0u64
+        let b_start: u64 = 0u64
+        for k in 0..op_from {
+            if ops[k].tag != 2u8 { a_start += 1u64 }
+            if ops[k].tag != 1u8 { b_start += 1u64 }
+        }
+        let a_count: u64 = 0u64
+        let b_count: u64 = 0u64
+        for k in op_from..op_to + 1u64 {
+            if ops[k].tag != 2u8 { a_count += 1u64 }
+            if ops[k].tag != 1u8 { b_count += 1u64 }
+        }
+        out.push("@@ -${fmt_range(a_start, a_count)} +${fmt_range(b_start, b_count)} @@\n")
+        for k in op_from..op_to + 1u64 {
+            let op: DiffOp = ops[k]
+            if op.tag == 0u8 {
+                let content0: str = if full { a[op.ai].clone() } else { elide_line(a[op.ai].clone()) }
+                out.push(" ${content0}")
+                if a_cr[op.ai] { out.push("\r") }
+                out.push("\n")
+                if op.ai == n - 1u64 && op.bj == m - 1u64 && !old_has_nl && !new_has_nl {
+                    out.push("\\ No newline at end of file\n")
+                }
+            } else if op.tag == 1u8 {
+                let content1: str = if full { a[op.ai].clone() } else { elide_line(a[op.ai].clone()) }
+                out.push("-${content1}")
+                if a_cr[op.ai] { out.push("\r") }
+                out.push("\n")
+                if op.ai == n - 1u64 && !old_has_nl {
+                    out.push("\\ No newline at end of file\n")
+                }
+            } else {
+                let content2: str = if full { b[op.bj].clone() } else { elide_line(b[op.bj].clone()) }
+                out.push("+${content2}")
+                if b_cr[op.bj] { out.push("\r") }
+                out.push("\n")
+                if op.bj == m - 1u64 && !new_has_nl {
+                    out.push("\\ No newline at end of file\n")
+                }
+            }
+        }
+        g = g_end + 1u64
+    }
+    out
+}
+
+fn deletion_diff(path: str, text: str, full: bool) -> str {
+    let lines: Vec<str> = split_lines(text)
+    let flags: Vec<bool> = line_cr_flags(text)
+    let out: str = "--- a/${path}\n+++ /dev/null\n"
+    if lines.len() > 0u64 {
+        out.push("@@ -1,${lines.len()} +0,0 @@\n")
+    } else {
+        out.push("@@ -0,0 +0,0 @@\n")
+    }
+    for i in 0..lines.len() {
+        let content: str = if full { lines[i].clone() } else { elide_line(lines[i].clone()) }
+        out.push("-${content}")
+        if flags[i] { out.push("\r") }
+        out.push("\n")
+    }
+    if lines.len() > 0u64 && !has_trailing_nl(text) {
+        out.push("\\ No newline at end of file\n")
+    }
+    out
+}
+
+fn creation_diff(path: str, text: str, full: bool) -> str {
+    let lines: Vec<str> = split_lines(text)
+    let flags: Vec<bool> = line_cr_flags(text)
+    let out: str = "--- /dev/null\n+++ ${path}\n"
+    if lines.len() > 0u64 {
+        out.push("@@ -0,0 +1,${lines.len()} @@\n")
+    } else {
+        out.push("@@ -0,0 +0,0 @@\n")
+    }
+    for i in 0..lines.len() {
+        let content: str = if full { lines[i].clone() } else { elide_line(lines[i].clone()) }
+        out.push("+${content}")
+        if flags[i] { out.push("\r") }
+        out.push("\n")
+    }
+    if lines.len() > 0u64 && !has_trailing_nl(text) {
+        out.push("\\ No newline at end of file\n")
+    }
+    out
+}
+
+// ---- io helpers ----
+
+fn read_all_stdin() -> Vec<u8> needs { std.sys.Stdio } fails { Oops } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = match (try std.sys.Stdio.read_in(mut buf)) {
+            .Ok(n) => n,
+            .Err(e) => fail Oops { msg: "$e" },
+        }
+        if n == 0u64 { break }
+    }
+    buf.into_vec()
+}
+
+fn out_str(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(s))
+}
+
+fn err_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+// ---- batch ----
+
+struct BatchCli {
+    ops_source: str = "",
+    mode_cli: str = "",
+    dry_run: bool = false,
+    no_backup: bool = false,
+    no_fsync: bool = false,
+    no_diff: bool = false,
+    hash_prefix: str = "",
+    default_file: str = "",
+    full: bool = false,
+}
+
+fn state_for_move(path: str) -> FileState needs { std.sys.Fs } fails { Oops } {
+    match (try state_for(path)) {
+        .Ok(st) => st,
+        .Err(e) => {
+            if is_symlink_b(path) {
+                FileState {
+                    path: path.clone(),
+                    existed: true,
+                    inmem: true,
+                    orig_text: "",
+                    orig_raw: Vec.new(),
+                    current: "",
+                    enc: EncKind.Utf8,
+                    backup: true,
+                    sync: true,
+                }
+            } else {
+                fail Oops { msg: e.msg }
+            }
+        },
+    }
+}
+
+fn batch_get_state(mut states: Map<str, FileState>, mut order: Vec<str>, path: str) -> FileState needs { std.sys.Fs } fails { Oops } {
+    match states.get_view(path) {
+        .Some(v) => v.to_owned(),
+        .None => {
+            let s2: FileState = state_for_move(path)?
+            order.push(path.clone())
+            s2
+        },
+    }
+}
+
+fn execute_actions(actions: Vec<BatchAction>) -> () needs { std.sys.Fs } fails { Oops } {
+    for ev0 in actions {
+        let ev: BatchAction = ev0.clone()
+        if ev.kind == "delete" {
+            if lstat_ok(ev.path.clone()) {
+                if ev.backup {
+                    let bak: str = "${ev.path}.pre-edit.bak"
+                    match (try std.sys.Fs.rename(ev.path.clone(), bak.clone())) {
+                        .Ok(_) => (),
+                        .Err(_) => {
+                            if lstat_ok(bak.clone()) {
+                                match (try std.sys.Fs.remove(bak.clone())) {
+                                    .Ok(_) => (),
+                                    .Err(e) => fail Oops { msg: "$e" },
+                                }
+                                match (try std.sys.Fs.rename(ev.path.clone(), bak.clone())) {
+                                    .Ok(_) => (),
+                                    .Err(e) => fail Oops { msg: "$e" },
+                                }
+                            } else {
+                                match (try std.sys.Fs.rename(ev.path.clone(), bak.clone())) {
+                                    .Ok(_) => (),
+                                    .Err(e) => fail Oops { msg: "$e" },
+                                }
+                            }
+                        },
+                    }
+                } else {
+                    match (try std.sys.Fs.remove(ev.path.clone())) {
+                        .Ok(_) => (),
+                        .Err(e) => fail Oops { msg: "$e" },
+                    }
+                }
+            }
+        } else if ev.kind == "rename" {
+            mkdirs_parent(ev.to_path.clone())
+            let src_exists: bool = lstat_ok(ev.path.clone())
+            let need_write: bool = !src_exists || ev.snapshot != ev.src_orig_text
+            if need_write {
+                write_atomic(ev.path.clone(), ev.snapshot.clone(), ev.src_backup, ev.src_sync, ev.enc, ev.src_orig_raw.clone(), ev.src_has_orig)?
+            }
+            match (try std.sys.Fs.rename(ev.path.clone(), ev.to_path.clone())) {
+                .Ok(_) => (),
+                .Err(e) => fail Oops { msg: "$e" },
+            }
+        }
+    }
+}
+
+fn batch_apply_one(mut states: Map<str, FileState>, mut order: Vec<str>, mut actions: Vec<BatchAction>, cli: BatchCli, move op: Op) -> () needs { std.sys.Fs } fails { Oops } {
+    if op.kind == "set" {
+        op.kind = "json-set"
+    }
+    let kind: str = op.kind.clone()
+    let path: str = if op.path.len() > 0u64 { op.path.clone() } else { cli.default_file.clone() }
+    if path.len() == 0u64 && kind == "rename" && op.from_file.len() > 0u64 {
+        path = op.from_file.clone()
+    }
+    if path.len() == 0u64 {
+        fail Oops { msg: "missing path/file" }
+    }
+    op.path = path.clone()
+    if cli.no_backup && !op.has_backup_field {
+        op.backup = false
+    }
+    if cli.no_fsync && !op.has_sync_field {
+        op.sync = false
+    }
+    if cli.hash_prefix.len() > 0u64 && op.hash_prefix.len() == 0u64 {
+        op.hash_prefix = cli.hash_prefix.clone()
+    }
+    if kind == "delete" {
+        let st: FileState = batch_get_state(mut states, mut order, path.clone())?
+        if st.deleted || st.renamed_away {
+            fail Oops { msg: "${path}: file was deleted or renamed earlier in this batch" }
+        }
+        if !st.inmem {
+            fail Oops { msg: "${path}: file does not exist" }
+        }
+        check_op_hash(st.clone(), op.clone())?
+        let backup_val: bool = op.backup
+        if !op.backup { st.backup = false }
+        if !op.sync { st.sync = false }
+        let action: BatchAction = BatchAction {
+            kind: "delete",
+            path: path.clone(),
+            backup: backup_val,
+            snapshot: st.current.clone(),
+            src_orig_text: st.orig_text.clone(),
+            src_orig_raw: st.orig_raw.clone(),
+            src_has_orig: st.existed,
+            src_backup: st.backup,
+            src_sync: st.sync,
+            enc: st.enc,
+        }
+        st.deleted = true
+        st.delete_backup = backup_val
+        actions.push(action)
+        states.insert(path.clone(), st)
+        return ()
+    }
+    if kind == "rename" {
+        let st: FileState = batch_get_state(mut states, mut order, path.clone())?
+        if st.deleted || st.renamed_away {
+            fail Oops { msg: "${path}: file was deleted or renamed earlier in this batch" }
+        }
+        if !st.inmem {
+            fail Oops { msg: "${path}: file does not exist" }
+        }
+        if !op.has_to_path || op.to_path.len() == 0u64 {
+            fail Oops { msg: "${path}: rename needs to" }
+        }
+        let dest: str = op.to_path.clone()
+        check_op_hash(st.clone(), op.clone())?
+        if dest == path {
+            fail Oops { msg: "${dest}: rename destination exists (same as source)" }
+        }
+        let dst: FileState = batch_get_state(mut states, mut order, dest.clone())?
+        let revived: bool = dst.deleted || dst.renamed_away
+        if !revived && (dst.inmem || dst.existed || lstat_ok(dest.clone())) {
+            fail Oops { msg: "${dest}: rename destination exists" }
+        }
+        let snapshot: str = st.current.clone()
+        dst.deleted = false
+        dst.renamed_away = false
+        dst.revived = revived
+        dst.current = snapshot.clone()
+        dst.inmem = true
+        dst.enc = st.enc
+        dst.move_from = path.clone()
+        dst.rename_snapshot = snapshot.clone()
+        dst.backup = st.backup
+        dst.sync = st.sync
+        let action2: BatchAction = BatchAction {
+            kind: "rename",
+            path: path.clone(),
+            to_path: dest.clone(),
+            snapshot: snapshot.clone(),
+            src_orig_text: st.orig_text.clone(),
+            src_orig_raw: st.orig_raw.clone(),
+            src_has_orig: st.existed,
+            src_backup: st.backup,
+            src_sync: st.sync,
+            enc: st.enc,
+        }
+        st.renamed_away = true
+        actions.push(action2)
+        states.insert(path.clone(), st)
+        states.insert(dest.clone(), dst)
+        return ()
+    }
+    let st2: FileState = batch_get_state(mut states, mut order, path.clone())?
+    let st3: FileState = st2
+    apply_to_state(mut st3, op)?
+    states.insert(path.clone(), st3)
+    ()
+}
+
+fn write_state_only(states: Vec<FileState>, idx: u64) -> bool needs { std.sys.Fs } {
+    let st: FileState = states[idx].clone()
+    let has_orig: bool = st.existed && st.move_from.len() == 0u64
+    match (try write_atomic(st.path.clone(), st.current.clone(), st.backup, st.sync, st.enc, st.orig_raw.clone(), has_orig)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn state_lookup(states: Map<str, FileState>, path: str) -> FileState {
+    match states.get_view(path) {
+        .Some(v) => v.to_owned(),
+        .None => FileState {
+            path: path.clone(),
+            existed: false,
+            inmem: false,
+            orig_text: "",
+            orig_raw: Vec.new(),
+            current: "",
+            enc: EncKind.Utf8,
+            backup: true,
+            sync: true,
+        },
+    }
+}
+
+fn parallel_write(changed: Vec<FileState>) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let failed: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for idx in 0..changed.len() {
+            let t = fork {
+                if !write_state_only(changed, idx) {
+                    failed.store(true, std.sync.Ordering.Release)
+                }
+            }
+            tasks.push_linear(move t)
+        }
+        for t in move tasks {
+            t.join_ok()
+        }
+    }
+    !failed.load(std.sync.Ordering.Acquire)
+}
+
+fn do_batch(cli: BatchCli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Oops } {
+    let raw_text: str = if cli.ops_source == "-" {
+        let b: Vec<u8> = read_all_stdin()?
+        let d: Decoded = decode_raw(b, "batch payload")?
+        d.text
+    } else {
+        frag_text(cli.ops_source)?
+    }
+    let payload: std.json.Value = match (try std.json.Value.parse(raw_text)) {
+        .Ok(v) => v,
+        .Err(e) => fail Oops { msg: "batch: cannot load payload: ${e.format()}" },
+    }
+    let mode: str = "sequential"
+    let dry_run: bool = cli.dry_run
+    let diff_enabled: bool = !cli.no_diff
+    let full_diff: bool = cli.full
+    let ops_list: Vec<std.json.Value> = Vec.new()
+    if payload.is_object() {
+        match jfield(payload, "mode") {
+            .Some(x) => {
+                if jtruthy(x) { mode = jstr_of(x) }
+            },
+            .None => (),
+        }
+        match jfield(payload, "dry_run") {
+            .Some(x) => {
+                if jtruthy(x) { dry_run = true }
+            },
+            .None => (),
+        }
+        match jfield(payload, "dry-run") {
+            .Some(x) => {
+                if jtruthy(x) { dry_run = true }
+            },
+            .None => (),
+        }
+        match jfield(payload, "full") {
+            .Some(x) => {
+                if jtruthy(x) { full_diff = true }
+            },
+            .None => (),
+        }
+        match jfield(payload, "diff") {
+            .Some(x) => match x.as_bool() {
+                .Some(b) => {
+                    if !b { diff_enabled = false }
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+        match jfield(payload, "ops") {
+            .Some(x) => match x {
+                .List { items } => {
+                    for j in 0..items.len() {
+                        ops_list.push(items.get(j).clone())
+                    }
+                },
+                _ => fail Oops { msg: "batch: ops must be a list" },
+            },
+            .None => fail Oops { msg: "batch: ops must be a list" },
+        }
+    } else if payload.is_array() {
+        if cli.mode_cli.len() > 0u64 {
+            mode = cli.mode_cli.clone()
+        }
+        match payload {
+            .List { items } => {
+                for j in 0..items.len() {
+                    ops_list.push(items.get(j).clone())
+                }
+            },
+            _ => (),
+        }
+    } else {
+        fail Oops { msg: "batch: payload must be an object {mode,dry_run,ops} or a list of ops" }
+    }
+    let states: Map<str, FileState> = Map.new()
+    let order: Vec<str> = Vec.new()
+    let actions: Vec<BatchAction> = Vec.new()
+    let idx: u64 = 0u64
+    for opv in ops_list {
+        let op: Op = op_from_json(opv)
+        match (try batch_apply_one(mut states, mut order, mut actions, cli, move op)) {
+            .Ok(_) => (),
+            .Err(e) => fail Oops { msg: "batch op ${idx} (index ${idx}) failed: ${e.msg}; nothing written" },
+        }
+        idx += 1u64
+    }
+    let diffs: str = ""
+    if actions.len() > 0u64 {
+        if diff_enabled {
+            for ev0 in actions.clone() {
+                let ev: BatchAction = ev0.clone()
+                if ev.kind == "delete" {
+                    let st: FileState = state_lookup(states, ev.path.clone())
+                    if st.move_from.len() > 0u64 {
+                        diffs.push(deletion_diff(ev.path.clone(), ev.snapshot.clone(), full_diff))
+                    } else if st.existed {
+                        diffs.push(deletion_diff(ev.path.clone(), st.orig_text.clone(), full_diff))
+                    }
+                } else if ev.kind == "rename" {
+                    let sst: FileState = state_lookup(states, ev.path.clone())
+                    let dst: FileState = state_lookup(states, ev.to_path.clone())
+                    if sst.move_from.len() > 0u64 {
+                        diffs.push(deletion_diff(ev.path.clone(), ev.snapshot.clone(), full_diff))
+                    } else if sst.existed {
+                        diffs.push(deletion_diff(ev.path.clone(), sst.orig_text.clone(), full_diff))
+                    }
+                    diffs.push(creation_diff(ev.to_path.clone(), dst.current.clone(), full_diff))
+                }
+            }
+        }
+        for p0 in order.clone() {
+            let p: str = p0.clone()
+            let st: FileState = state_lookup(states, p.clone())
+            if st.deleted || st.renamed_away || st.move_from.len() > 0u64 || st.revived {
+                continue
+            }
+            if st.inmem && (st.current != st.orig_text || !st.existed) {
+                if diff_enabled {
+                    diffs.push(unified_diff(st.path.clone(), st.orig_text.clone(), st.current.clone(), full_diff))
+                }
+            }
+        }
+        if !dry_run {
+            execute_actions(actions)?
+            for p1 in order.clone() {
+                let p: str = p1.clone()
+                let st: FileState = state_lookup(states, p.clone())
+                if st.deleted || st.renamed_away || !st.inmem {
+                    continue
+                }
+                if st.move_from.len() > 0u64 && st.current == st.rename_snapshot {
+                    continue
+                }
+                if st.current != st.orig_text || !st.existed {
+                    let has_orig: bool = st.existed && st.move_from.len() == 0u64
+                    match (try write_atomic(st.path.clone(), st.current.clone(), st.backup, st.sync, st.enc, st.orig_raw.clone(), has_orig)) {
+                        .Ok(_) => (),
+                        .Err(e) => fail Oops { msg: "batch: write failed: ${e.msg}" },
+                    }
+                }
+            }
+        }
+        out_str(diffs)
+        return 0u8
+    }
+    let changed: Vec<FileState> = Vec.new()
+    for p0 in order {
+        let p: str = p0.clone()
+        match states.get_view(p) {
+            .Some(v) => {
+                let st: FileState = v.to_owned()
+                if st.inmem && (st.current != st.orig_text || !st.existed) {
+                    if diff_enabled {
+                        diffs.push(unified_diff(st.path.clone(), st.orig_text.clone(), st.current.clone(), full_diff))
+                    }
+                    changed.push(st)
+                }
+            },
+            .None => (),
+        }
+    }
+    if !dry_run && changed.len() > 0u64 {
+        if mode == "parallel" && changed.len() > 1u64 {
+            if !parallel_write(changed) {
+                fail Oops { msg: "batch: write failed: parallel write error" }
+            }
+        } else {
+            for st0 in changed {
+                let st: FileState = st0.clone()
+                match (try write_atomic(st.path.clone(), st.current.clone(), st.backup, st.sync, st.enc, st.orig_raw.clone(), st.existed)) {
+                    .Ok(_) => (),
+                    .Err(e) => fail Oops { msg: "batch: write failed: ${e.msg}" },
+                }
+            }
+        }
+    }
+    out_str(diffs)
+    0u8
+}
+
+// ---- serve ----
+
+struct ReadEntry {
+    key: str,
+    sha: str,
+    out: str,
+    lines: u64,
+}
+
+fn cache_find(entries: Vec<ReadEntry>, key: str) -> Option<(str, u64)> {
+    for e in entries {
+        if e.key == key {
+            return .Some((e.sha.clone(), e.lines))
+        }
+    }
+    .None
+}
+
+fn cache_put(mut es: Vec<ReadEntry>, move entry: ReadEntry) {
+    let kept: Vec<ReadEntry> = Vec.new()
+    for e in es {
+        if e.key != entry.key {
+            kept.push(e.clone())
+        }
+    }
+    kept.push(entry)
+    while kept.len() > 64u64 {
+        let trimmed: Vec<ReadEntry> = Vec.new()
+        for i in 1..kept.len() {
+            trimmed.push(kept[i].clone())
+        }
+        kept = trimmed
+    }
+    es = kept
+}
+
+fn serve_read(op: Op, cache: std.sync.Mutex<Vec<ReadEntry>>) -> str needs { std.sys.Fs } fails { Oops } {
+    if op.path.len() == 0u64 {
+        fail Oops { msg: "read: missing file/path" }
+    }
+    let head_s: str = if op.has_head { "${op.head}" } else { "" }
+    let tail_s: str = if op.has_tail { "${op.tail}" } else { "" }
+    let lines_s: str = if op.has_lines { op.lines.clone() } else { "<none>" }
+    let full_s: str = if op.full { "1" } else { "0" }
+    let key: str = "${op.path}|${head_s}|${tail_s}|${lines_s}|${full_s}"
+    if !op.full {
+        let hit: Option<(str, u64)> = cache.with { mut es => cache_find(es, key) }
+        match hit {
+            .Some(hp) => {
+                let raw: Vec<u8> = rd_bytes(op.path)?
+                if sha_hex(raw) == hp.0 {
+                    let p12: str = hp.0[0..12].clone()
+                    return "UNCHANGED sha256:${p12} bytes:${raw.len()} lines:${hp.1}"
+                }
+            },
+            .None => (),
+        }
+    }
+    let (out, sha, _rawlen, lines): (str, str, u64, u64) = core_read(op.path, op)?
+    let entry: ReadEntry = ReadEntry { key: key.clone(), sha: sha.clone(), out: out.clone(), lines: lines }
+    cache.with { mut es => cache_put(mut es, move entry) }
+    out
+}
+
+fn strip_bom_lines(files: Vec<str>) -> str needs { std.sys.Fs } fails { Oops } {
+    let out: str = ""
+    let first: bool = true
+    for p0 in files {
+        let p: str = p0.clone()
+        let raw: Vec<u8> = rd_bytes(p)?
+        if !first { out.push("\n") }
+        first = false
+        if has_any_bom(raw) {
+            let dec: Decoded = decode_raw(raw, p)?
+            write_atomic(p, dec.text, false, true, EncKind.Utf8, raw.clone(), true)?
+            out.push("${p}: BOM stripped")
+        } else {
+            out.push("${p}: no BOM")
+        }
+    }
+    out
+}
+
+fn execute_op(op: Op, cache: std.sync.Mutex<Vec<ReadEntry>>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Oops } {
+    let kind: str = if op.kind == "set" { "json-set" } else { op.kind.clone() }
+    if kind == "ping" { return "pong" }
+    if kind == "echo" { return op.echo_text.clone() }
+    if kind == "replace" || kind == "json-set" || kind == "write" || kind == "append" || kind == "toml-set" || kind == "env-set" || kind == "delete" || kind == "rename" {
+        return core_file_op(op)?
+    }
+    if kind == "read" {
+        return serve_read(op, cache)?
+    }
+    if kind == "grep" {
+        let (out, _count, truncated, _skipped): (str, u64, bool, Vec<str>) = core_grep(op.pattern, op.files, op.ignore_case, op.maxv, op.full)?
+        let res: str = out
+        if truncated && res.len() > 0u64 {
+            let cap_disp: i64 = if op.maxv > 0i64 { op.maxv } else { 200i64 }
+            res.push("\n# capped at ${cap_disp} matches (max=0 for all)")
+        }
+        if res.len() == 0u64 { return "0 matches" }
+        return res
+    }
+    if kind == "hash" {
+        return core_hash(op.files)?
+    }
+    if kind == "check" {
+        let (text, bad): (str, u64) = core_check(op.files)
+        if bad > 0u64 {
+            fail Oops { msg: text }
+        }
+        return text
+    }
+    if kind == "run" {
+        return core_run(op)?
+    }
+    if kind == "strip-bom" {
+        return strip_bom_lines(op.files)?
+    }
+    fail Oops { msg: "unknown op '${kind}'" }
+}
+
+fn ms_since(t0: u64) -> u64 needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    if now > t0 { (now - t0) / 1000000u64 } else { 0u64 }
+}
+
+fn ok_resp(idv: std.json.Value, out: str, ms: u64) -> str {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("id", idv)
+    ob.push("ok", std.json.Value.Bool { value: true })
+    ob.push("out", std.json.Value.Str { value: out.clone() })
+    ob.push("ms", std.json.Value.from_u64(ms))
+    ob.finish().encode()
+}
+
+fn err_resp(idv: std.json.Value, msg: str, ms: u64) -> str {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("id", idv)
+    ob.push("ok", std.json.Value.Bool { value: false })
+    ob.push("error", std.json.Value.Str { value: msg.clone() })
+    ob.push("ms", std.json.Value.from_u64(ms))
+    ob.finish().encode()
+}
+
+fn handle_parsed(v: std.json.Value, t0: u64, cache: std.sync.Mutex<Vec<ReadEntry>>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let idv: std.json.Value = match jfield(v, "id") {
+        .Some(x) => x,
+        .None => std.json.Value.Null,
+    }
+    // Ping fast path: identical response without full op extraction.
+    match v.get_view("op") {
+        .Some(x) => {
+            let is_ping: bool = match x {
+                std.json.Value.Str { value } => value == "ping",
+                _ => false,
+            }
+            if is_ping { return ok_resp(idv, "pong", ms_since(t0)) }
+        },
+        .None => (),
+    }
+    let op: Op = op_from_json(v)
+    match (try execute_op(op, cache)) {
+        .Ok(out) => ok_resp(idv, out, ms_since(t0)),
+        .Err(e) => err_resp(idv, "OpError: ${e.msg}", ms_since(t0)),
+    }
+}
+
+fn parse_request(line: Vec<u8>) -> Result<std.json.Value, str> {
+    match (try std.bytes.to_str(line)) {
+        .Err(_) => .Err("OpError: cannot decode as utf-8 text"),
+        .Ok(s) => {
+            let sb: [u8] = s
+            let edge_ws: bool = sb.len() > 0u64 && (sb[0u64] == 32u8 || sb[0u64] == 9u8 || sb[0u64] == 13u8 || sb[0u64] == 10u8 || sb[sb.len() - 1u64] == 32u8 || sb[sb.len() - 1u64] == 9u8 || sb[sb.len() - 1u64] == 13u8 || sb[sb.len() - 1u64] == 10u8)
+            let t: str = if edge_ws { trim_owned(s) } else { s }
+            if t.len() == 0u64 { return .Err("") }
+            match (try std.json.Value.parse(t)) {
+                .Err(_) => .Err("bad json request"),
+                .Ok(v) => {
+                    if v.is_object() { .Ok(v) } else { .Err("bad json request") }
+                },
+            }
+        },
+    }
+}
+
+fn handle_line(line: Vec<u8>, cache: std.sync.Mutex<Vec<ReadEntry>>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let t0: u64 = std.sys.Clock.now()
+    match parse_request(line) {
+        .Ok(v) => handle_parsed(v, t0, cache),
+        .Err(m) => {
+            if m.len() == 0u64 { "" } else { err_resp(std.json.Value.Null, m, ms_since(t0)) }
+        },
+    }
+}
+
+fn req_is_async(v: std.json.Value) -> bool {
+    match jfield(v, "async") {
+        .Some(x) => jtruthy(x),
+        .None => false,
+    }
+}
+
+fn emit_line(s: str) needs { std.sys.Stdio } {
+    out_str("${s}\n")
+}
+
+fn dec_pending(pending: std.sync.Atomic<u64>) {
+    if pending.load(std.sync.Ordering.Acquire) > 0u64 {
+        let _ = pending.fetch_add(18446744073709551615u64, std.sync.Ordering.SeqCst)
+    }
+}
+
+fn emit_locked(s: str, emit_lock: std.sync.Mutex<u64>) needs { std.sys.Stdio } {
+    emit_lock.with { mut g => emit_line(s) }
+}
+
+fn route_line(move line: Vec<u8>, work: std.sync.Channel<Vec<u8>>, cache: std.sync.Mutex<Vec<ReadEntry>>, pending: std.sync.Atomic<u64>, emit_lock: std.sync.Mutex<u64>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let t0: u64 = std.sys.Clock.now()
+    match parse_request(line) {
+        .Ok(v) => {
+            if req_is_async(v) {
+                let _ = pending.fetch_add(1u64, std.sync.Ordering.SeqCst)
+                let _ = work.send(move line)
+            } else {
+                let r: str = handle_parsed(v, t0, cache)
+                if r.len() > 0u64 {
+                    emit_locked(r, emit_lock)
+                }
+            }
+        },
+        .Err(m) => {
+            if m.len() > 0u64 {
+                emit_locked(err_resp(std.json.Value.Null, m, ms_since(t0)), emit_lock)
+            }
+        },
+    }
+}
+
+// The reader task handles synchronous requests inline (no leader polling
+// delay) and dispatches async requests to the worker pool, which blocks
+// on recv and emits under emit_lock as results arrive.
+fn reader_loop(work: std.sync.Channel<Vec<u8>>, cache: std.sync.Mutex<Vec<ReadEntry>>, pending: std.sync.Atomic<u64>, emit_lock: std.sync.Mutex<u64>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = match (try std.sys.Stdio.read_in(mut buf)) {
+            .Ok(n) => n,
+            .Err(_) => break,
+        }
+        if n == 0u64 { break }
+        loop {
+            let at: u64 = std.bytes.find_byte(buf.view_of(), 0u64, buf.len(), 10u8)
+            if at >= buf.len() { break }
+            let line: Vec<u8> = buf.view_of()[0..at].to_vec()
+            route_line(move line, work, cache, pending, emit_lock)
+            buf.consume(at + 1u64)
+        }
+    }
+    if buf.len() > 0u64 {
+        let rest: Vec<u8> = buf.view_of().to_vec()
+        route_line(move rest, work, cache, pending, emit_lock)
+    }
+}
+
+fn worker_loop(work: std.sync.Channel<Vec<u8>>, cache: std.sync.Mutex<Vec<ReadEntry>>, pending: std.sync.Atomic<u64>, emit_lock: std.sync.Mutex<u64>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    loop {
+        match (try work.recv()) {
+            .Ok(line) => {
+                let r: str = handle_line(line, cache)
+                if r.len() > 0u64 {
+                    emit_locked(r, emit_lock)
+                }
+                dec_pending(pending)
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+fn do_serve() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let work: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(128u64)
+    let pending: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let cache: std.sync.Mutex<Vec<ReadEntry>> = std.sync.Mutex.new(Vec.new())
+    let emit_lock: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    scope {
+        let rd = fork { reader_loop(work, cache, pending, emit_lock) }
+        let w1 = fork { worker_loop(work, cache, pending, emit_lock) }
+        let w2 = fork { worker_loop(work, cache, pending, emit_lock) }
+        let w3 = fork { worker_loop(work, cache, pending, emit_lock) }
+        let w4 = fork { worker_loop(work, cache, pending, emit_lock) }
+        rd.join_ok()
+        let deadline: u64 = std.sys.Clock.now() + 30000000000u64
+        while pending.load(std.sync.Ordering.Acquire) > 0u64 && std.sys.Clock.now() < deadline {
+        }
+        std.sync.Channel.close(work)
+        w1.join_ok()
+        w2.join_ok()
+        w3.join_ok()
+        w4.join_ok()
+    }
+    std.sync.Channel.release(move work)
+    let _c = std.sync.Mutex.into_inner(move cache)
+    let _e = std.sync.Mutex.into_inner(move emit_lock)
+    0u8
+}
+
+// ---- CLI ----
+
+fn all_args() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = Vec.new()
+    loop (i: u64 = 0u64) {
+        match std.sys.Env.arg(i) {
+            .Some(a) => {
+                out.push(a)
+                continue(i + 1u64)
+            },
+            .None => break out,
+        }
+    }
+}
+
+fn vec_contains_str(v: Vec<str>, s: str) -> bool {
+    for x in v {
+        if x == s { return true }
+    }
+    false
+}
+
+fn split_flags(args: Vec<str>, value_flags: Vec<str>, bool_flags: Vec<str>) -> (Vec<str>, Map<str, str>, Map<str, bool>) fails { Oops } {
+    let pos: Vec<str> = Vec.new()
+    let opts: Map<str, str> = Map.new()
+    let bools: Map<str, bool> = Map.new()
+    let n: u64 = args.len()
+    let i: u64 = 0u64
+    while i < n {
+        let t: str = args[i].clone()
+        if t == "--" {
+            i += 1u64
+            while i < n {
+                pos.push(args[i].clone())
+                i += 1u64
+            }
+            break
+        }
+        if t == "-i" && vec_contains_str(bool_flags, "-i") {
+            bools.insert("-i".clone(), true)
+            i += 1u64
+            continue
+        }
+        if t.starts_with("--") {
+            let b: [u8] = t
+            let eq: u64 = std.bytes.find_byte(b, 0u64, b.len(), 61u8)
+            let has_inline: bool = eq < b.len()
+            let name: str = if has_inline { t[0..eq].clone() } else { t.clone() }
+            let inline_val: str = if has_inline { t[eq + 1u64..b.len()].clone() } else { "".clone() }
+            if vec_contains_str(value_flags, name) {
+                if has_inline {
+                    opts.insert(name.clone(), inline_val)
+                } else if i + 1u64 < n {
+                    opts.insert(name.clone(), args[i + 1u64].clone())
+                    i += 1u64
+                } else {
+                    fail Oops { msg: "flag ${name} needs a value" }
+                }
+                i += 1u64
+                continue
+            }
+            if vec_contains_str(bool_flags, name) {
+                if has_inline {
+                    bools.insert(name.clone(), inline_val == "true")
+                } else {
+                    bools.insert(name.clone(), true)
+                }
+                i += 1u64
+                continue
+            }
+            fail Oops { msg: "unknown flag ${name}" }
+        }
+        if t.starts_with("-") && t != "-" {
+            fail Oops { msg: "unknown flag ${t}" }
+        }
+        pos.push(t)
+        i += 1u64
+    }
+    (pos, opts, bools)
+}
+
+fn map_get_str(m: Map<str, str>, key: str) -> Option<str> {
+    match m.get_view(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+fn map_has_bool(m: Map<str, bool>, key: str) -> bool {
+    match m.get_view(key) {
+        .Some(v) => v.to_owned(),
+        .None => false,
+    }
+}
+
+fn og(m: Map<str, str>, key: str, def: str) -> str {
+    match map_get_str(m, key) {
+        .Some(s) => s,
+        .None => def.clone(),
+    }
+}
+
+fn hash_from_opts(opts: Map<str, str>) -> str {
+    for k in ["--hash", "--hash-prefix", "--expect-hash"] {
+        match map_get_str(opts, k) {
+            .Some(s) => {
+                if s.len() > 0u64 { return s }
+            },
+            .None => (),
+        }
+    }
+    ""
+}
+
+fn apply_single(op: Op) -> (FileState, u64) needs { std.sys.Fs } fails { Oops } {
+    let st: FileState = state_for(op.path)?
+    let found: u64 = match (try apply_to_state(mut st, op)) {
+        .Ok(f) => f,
+        .Err(e) => fail Oops { msg: "${e.msg}; file untouched" },
+    }
+    (st, found)
+}
+
+fn h_replace(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
+    let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--count", "--hash", "--hash-prefix", "--expect-hash", "--old", "--new", "--old-file", "--new-file"], ["--dry-run", "--no-backup", "--no-fsync"])?
+    if pos.len() == 0u64 {
+        fail Oops { msg: "replace needs FILE OLD NEW" }
+    }
+    let op: Op = Op {}
+    op.kind = "replace"
+    op.path = pos[0u64].clone()
+    match map_get_str(opts, "--old") {
+        .Some(s) => {
+            op.old = s
+            op.has_old = true
+        },
+        .None => {
+            if pos.len() > 1u64 {
+                op.old = pos[1u64].clone()
+                op.has_old = true
+            }
+        },
+    }
+    match map_get_str(opts, "--new") {
+        .Some(s) => {
+            op.new = s
+            op.has_new = true
+        },
+        .None => {
+            if pos.len() > 2u64 {
+                op.new = pos[2u64].clone()
+                op.has_new = true
+            }
+        },
+    }
+    op.old_file = og(opts, "--old-file", "")
+    op.new_file = og(opts, "--new-file", "")
+    if (!op.has_old && op.old_file.len() == 0u64) || (!op.has_new && op.new_file.len() == 0u64) {
+        fail Oops { msg: "replace needs OLD NEW (or --old/--new)" }
+    }
+    op.count_spec = og(opts, "--count", "1")
+    op.hash_prefix = hash_from_opts(opts)
+    op.backup = !map_has_bool(bools, "--no-backup")
+    op.sync = !map_has_bool(bools, "--no-fsync")
+    let (st, found): (FileState, u64) = apply_single(op)?
+    if map_has_bool(bools, "--dry-run") {
+        out_str("${op.path}: dry-run OK, ${found} replacement(s) would apply\n")
+        return 0u8
+    }
+    write_atomic(st.path.clone(), st.current.clone(), st.backup, st.sync, st.enc, st.orig_raw.clone(), st.existed)?
+    out_str("${op.path}: ${found} replacement(s) applied\n")
+    0u8
+}
+
+fn h_set(args: Vec<str>, kind: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
+    let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--type", "--hash", "--hash-prefix", "--expect-hash"], ["--dry-run", "--no-backup", "--no-fsync"])?
+    if pos.len() != 3u64 {
+        fail Oops { msg: "${kind} needs FILE KEY VALUE" }
+    }
+    let type_name: str = og(opts, "--type", "auto")
+    if type_name != "auto" && type_name != "str" && type_name != "int" && type_name != "bool" && type_name != "float" {
+        fail Oops { msg: "invalid --type '${type_name}'" }
+    }
+    let op: Op = Op {}
+    op.kind = kind.clone()
+    op.path = pos[0u64].clone()
+    op.key = pos[1u64].clone()
+    op.has_key = true
+    op.value = std.json.Value.Str { value: pos[2u64].clone() }
+    op.type_name = type_name
+    op.hash_prefix = hash_from_opts(opts)
+    op.backup = !map_has_bool(bools, "--no-backup")
+    op.sync = !map_has_bool(bools, "--no-fsync")
+    let (st, _found): (FileState, u64) = apply_single(op)?
+    if map_has_bool(bools, "--dry-run") {
+        out_str("${op.path}: dry-run OK, would set ${op.key}\n")
+        return 0u8
+    }
+    write_atomic(st.path.clone(), st.current.clone(), st.backup, st.sync, st.enc, st.orig_raw.clone(), st.existed)?
+    out_str("${op.path}: set ${op.key}\n")
+    0u8
+}
+
+fn h_delete(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
+    let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--hash", "--hash-prefix", "--expect-hash"], ["--no-backup", "--no-fsync"])?
+    if pos.len() != 1u64 {
+        fail Oops { msg: "delete needs FILE" }
+    }
+    let op: Op = Op {}
+    op.kind = "delete"
+    op.path = pos[0u64].clone()
+    op.hash_prefix = hash_from_opts(opts)
+    op.backup = !map_has_bool(bools, "--no-backup")
+    op.sync = !map_has_bool(bools, "--no-fsync")
+    let out: str = core_file_op(op)?
+    out_str("${out}\n")
+    0u8
+}
+
+fn h_rename(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
+    let (pos, opts, _bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--hash", "--hash-prefix", "--expect-hash"], [])?
+    if pos.len() != 2u64 {
+        fail Oops { msg: "rename needs FROM TO" }
+    }
+    let op: Op = Op {}
+    op.kind = "rename"
+    op.path = pos[0u64].clone()
+    op.to_path = pos[1u64].clone()
+    op.has_to_path = true
+    op.hash_prefix = hash_from_opts(opts)
+    let out: str = core_file_op(op)?
+    out_str("${out}\n")
+    0u8
+}
+
+fn h_write(args: Vec<str>, kind: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
+    let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--text", "--from", "--hash", "--hash-prefix", "--expect-hash"], ["--no-backup", "--no-fsync"])?
+    if pos.len() == 0u64 {
+        fail Oops { msg: "${kind} needs FILE" }
+    }
+    let op: Op = Op {}
+    op.kind = kind.clone()
+    op.path = pos[0u64].clone()
+    match map_get_str(opts, "--text") {
+        .Some(s) => {
+            op.text = s
+            op.has_text = true
+        },
+        .None => {
+            if pos.len() > 1u64 {
+                op.text = pos[1u64].clone()
+                op.has_text = true
+            }
+        },
+    }
+    op.from_file = og(opts, "--from", "")
+    if !op.has_text && op.from_file.len() == 0u64 {
+        fail Oops { msg: "${kind} needs --from FILE or --text TEXT" }
+    }
+    op.hash_prefix = hash_from_opts(opts)
+    op.backup = !map_has_bool(bools, "--no-backup")
+    op.sync = !map_has_bool(bools, "--no-fsync")
+    let src: str = op_text(op)?
+    let (st, _found): (FileState, u64) = apply_single(op)?
+    write_atomic(st.path.clone(), st.current.clone(), st.backup, st.sync, st.enc, st.orig_raw.clone(), st.existed)?
+    if kind == "write" {
+        let bytes: Vec<u8> = encode_text(st.current, st.enc)?
+        let note: str = if st.enc is EncKind.Utf8 { "no BOM" } else { "with BOM" }
+        out_str("${op.path}: written (${bytes.len()} bytes, ${note})\n")
+    } else {
+        out_str("${op.path}: appended ${src.len()} bytes\n")
+    }
+    0u8
+}
+
+fn h_read(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
+    let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--head", "--tail", "--lines"], ["--full"])?
+    if pos.len() != 1u64 {
+        fail Oops { msg: "read needs FILE" }
+    }
+    let op: Op = Op {}
+    op.kind = "read"
+    op.path = pos[0u64].clone()
+    op.full = map_has_bool(bools, "--full")
+    match map_get_str(opts, "--head") {
+        .Some(s) => match parse_i64_loose(s) {
+            .Some(n) => {
+                op.head = n
+                op.has_head = true
+            },
+            .None => fail Oops { msg: "invalid --head '${s}'" },
+        },
+        .None => (),
+    }
+    match map_get_str(opts, "--tail") {
+        .Some(s) => match parse_i64_loose(s) {
+            .Some(n) => {
+                op.tail = n
+                op.has_tail = true
+            },
+            .None => fail Oops { msg: "invalid --tail '${s}'" },
+        },
+        .None => (),
+    }
+    match map_get_str(opts, "--lines") {
+        .Some(s) => {
+            op.lines = s
+            op.has_lines = true
+        },
+        .None => (),
+    }
+    let (out, _sha, _rawlen, _lines): (str, str, u64, u64) = core_read(op.path.clone(), op)?
+    out_str(out)
+    0u8
+}
+
+fn h_grep(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
+    let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--max", "--max-matches"], ["-i", "--ignore-case", "--case-insensitive", "--full"])?
+    if pos.len() < 2u64 {
+        fail Oops { msg: "grep needs PATTERN FILE..." }
+    }
+    let ignore: bool = map_has_bool(bools, "-i") || map_has_bool(bools, "--ignore-case") || map_has_bool(bools, "--case-insensitive")
+    let full: bool = map_has_bool(bools, "--full")
+    let maxv: i64 = match map_get_str(opts, "--max") {
+        .Some(s) => match parse_i64_loose(s) {
+            .Some(n) => n,
+            .None => fail Oops { msg: "invalid --max '${s}'" },
+        },
+        .None => match map_get_str(opts, "--max-matches") {
+            .Some(s) => match parse_i64_loose(s) {
+                .Some(n) => n,
+                .None => fail Oops { msg: "invalid --max '${s}'" },
+            },
+            .None => 200i64,
+        },
+    }
+    let files: Vec<str> = Vec.new()
+    for i in 1..pos.len() {
+        files.push(pos[i].clone())
+    }
+    let (out, count, truncated, skipped): (str, u64, bool, Vec<str>) = core_grep(pos[0u64].clone(), files, ignore, maxv, full)?
+    if out.len() > 0u64 {
+        out_str("${out}\n")
+    }
+    for s0 in skipped {
+        let s: str = s0.clone()
+        err_line("editblood: skipped binary ${s}")
+    }
+    if truncated {
+        err_line("# grep capped at ${maxv} matches (use --max=0 for all matches)")
+    }
+    if count > 0u64 { 0u8 } else { 1u8 }
+}
+
+fn h_hash(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
+    let (pos, _opts, _bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, [], [])?
+    if pos.len() == 0u64 {
+        fail Oops { msg: "hash needs FILE..." }
+    }
+    let out: str = core_hash(pos)?
+    out_str("${out}\n")
+    0u8
+}
+
+fn h_check(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
+    let (pos, _opts, _bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, [], [])?
+    if pos.len() == 0u64 {
+        fail Oops { msg: "check needs FILE..." }
+    }
+    let (text, bad): (str, u64) = core_check(pos)
+    if text.len() > 0u64 {
+        out_str("${text}\n")
+    }
+    if bad > 0u64 { 1u8 } else { 0u8 }
+}
+
+fn h_strip(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
+    let (pos, _opts, _bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, [], [])?
+    if pos.len() == 0u64 {
+        fail Oops { msg: "strip-bom needs FILE..." }
+    }
+    let out: str = strip_bom_lines(pos)?
+    if out.len() > 0u64 {
+        out_str("${out}\n")
+    }
+    0u8
+}
+
+fn h_batch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Oops } {
+    let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--ops", "--mode", "--hash", "--hash-prefix", "--expect-hash"], ["--dry-run", "--no-backup", "--no-fsync", "--no-diff", "--full"])?
+    let cli: BatchCli = BatchCli {}
+    cli.ops_source = match map_get_str(opts, "--ops") {
+        .Some(s) => s,
+        .None => fail Oops { msg: "batch needs --ops FILE-or-dash" },
+    }
+    cli.mode_cli = og(opts, "--mode", "")
+    if cli.mode_cli.len() > 0u64 && cli.mode_cli != "sequential" && cli.mode_cli != "parallel" {
+        fail Oops { msg: "batch: invalid mode '${cli.mode_cli}'" }
+    }
+    cli.dry_run = map_has_bool(bools, "--dry-run")
+    cli.no_backup = map_has_bool(bools, "--no-backup")
+    cli.no_fsync = map_has_bool(bools, "--no-fsync")
+    cli.no_diff = map_has_bool(bools, "--no-diff")
+    cli.full = map_has_bool(bools, "--full")
+    cli.hash_prefix = hash_from_opts(opts)
+    if pos.len() > 0u64 {
+        cli.default_file = pos[0u64].clone()
+    }
+    do_batch(cli)?
+}
+
+fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Oops } {
+    let argv: Vec<str> = all_args()
+    if argv.len() == 0u64 {
+        err_line("usage: editblood <replace|set|toml-set|env-set|batch|read|grep|hash|check|write|append|delete|rename|strip-bom|serve> ...")
+        return 2u8
+    }
+    let cmd: str = argv[0u64].clone()
+    let rest: Vec<str> = Vec.new()
+    for i in 1..argv.len() {
+        rest.push(argv[i].clone())
+    }
+    if cmd == "replace" {
+        return h_replace(rest)?
+    }
+    if cmd == "set" || cmd == "json-set" {
+        return h_set(rest, "json-set")?
+    }
+    if cmd == "toml-set" {
+        return h_set(rest, "toml-set")?
+    }
+    if cmd == "env-set" {
+        return h_set(rest, "env-set")?
+    }
+    if cmd == "delete" {
+        return h_delete(rest)?
+    }
+    if cmd == "rename" {
+        return h_rename(rest)?
+    }
+    if cmd == "read" {
+        return h_read(rest)?
+    }
+    if cmd == "grep" {
+        return h_grep(rest)?
+    }
+    if cmd == "hash" {
+        return h_hash(rest)?
+    }
+    if cmd == "check" {
+        return h_check(rest)?
+    }
+    if cmd == "write" {
+        return h_write(rest, "write")?
+    }
+    if cmd == "append" {
+        return h_write(rest, "append")?
+    }
+    if cmd == "strip-bom" {
+        return h_strip(rest)?
+    }
+    if cmd == "batch" {
+        return h_batch(rest)?
+    }
+    if cmd == "serve" {
+        if rest.len() > 0u64 {
+            fail Oops { msg: "serve takes no arguments" }
+        }
+        return do_serve()
+    }
+    fail Oops { msg: "unknown command '${cmd}'" }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.tasks.PoolTasks } {
+        match (try run_cli()) {
+            .Ok(rc) => rc,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("editblood: error: ${e.msg}")
+                2u8
+            },
+        }
+    }
+}
