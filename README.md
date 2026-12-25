@@ -112,6 +112,27 @@ Each wrapper was optimized in place (streaming windowed reads, stat-keyed serve 
 
 The remaining time is named physical floors, not wrapper overhead: T1 is process creation plus runtime/interpreter startup; T3 is one spawn amortized over the batch plus each file's first-touch open/read and the temp-write/close/rename of the atomic write; T5 adds the serve pipe round-trip to that same first-touch read and atomic write. Serve cache-miss reads still hash the whole file by design, because the UNCHANGED stub must name its sha256. Strobe paired A/B margins and the per-wrapper floor breakdowns are in [python.json](results/strobe-opt/python.json), [go.json](results/strobe-opt/go.json), [rust.json](results/strobe-opt/rust.json), and [blood.json](results/strobe-opt/blood.json); refused strobe write categories for Go and Rust carry no verdict there.
 
+### Blood challenge (2026-12-25)
+
+Blood was then optimized in place (`blood/main.blood` only) and re-measured same-session against Rust and Go — quiet sequential medians x15 for T1–T6, and strobe paired A/B (`cpu.work`, `--pairs auto`, one `--pairs 20` retry where strobe first refused) for the v6 operations. Evidence: [blood.json](results/blood-challenge/blood.json). Per-category winner after the challenge (Blood vs Rust vs Go only; ties and refusals claim no winner):
+
+| Category | Winner | Blood |
+| --- | --- | --- |
+| T1 cold `check` | Rust 6.362 ms | 8.284 ms (beats Go 9.095 ms) |
+| T2 cold read | Rust 6.270 ms | 7.714 ms (beats Go 8.340 ms) |
+| T3 batch per-op | **Blood 1.120 ms** | beats Rust 1.186 ms and Go 1.163 ms |
+| T4 batch+diff per-op | **Blood 1.105 ms** | beats Rust 1.150 ms and Go 1.202 ms |
+| T5 serve replace per-op | Rust 6.466 ms | 7.010 ms (Go 6.626 ms) |
+| T6 serve read per-op | **Blood 0.691 ms** | beats Rust 2.427 ms and Go 2.963 ms |
+| strobe read | Rust | decided worse vs Rust (+3%); same vs Go (−0.6%) |
+| strobe write | Rust | decided worse vs Rust (+2.0%); same vs Go (−1.1%) |
+| strobe edit | tie — no winner claimed | same vs Rust (−0.5%) and vs Go (−0.7%) |
+| strobe regex-grep | Go | decided better vs Rust (−9%), decided worse vs Go (+16%) |
+| strobe regex-replace | tie with Go — no overall winner claimed | decided better vs Rust (−1.4%); same vs Go (+0.1%) |
+| strobe glob | **Blood** | decided better vs Rust (−27.4%, `--pairs 20` after an auto refusal) and vs Go (−2%) |
+
+That is 12 pairwise wins and 7 losses for Blood, with 5 strobe ties (`same (±2%)`: edit vs Rust; read, write, edit, and regex-replace vs Go) that are not wins. Against the old Python baseline, strobe read (−53.8%) and edit (−38.2%, on a `--pairs 20` retry) are decided better, while baseline write was refused (Background) at `--pairs auto` and on one `--pairs 20` retry, so no verdict is claimed there. Blood does not win every category: T1/T2 still trail Rust on the bare-spawn gap (7.354 ms vs 5.796 ms this session), T5 trails on freshly regenerated ~630KB files where first-touch cost dominates, and strobe regex-grep still trails Go's RE2 raw scan (see [SPEC.md](SPEC.md#blood-challenge-note) for the levers applied and the floors that remain).
+
 ## Layout
 
 ```

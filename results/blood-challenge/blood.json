@@ -1,0 +1,330 @@
+{
+ "research_refs": [
+  "blood-challenge PLAN.md (prior workflow result 1: bl-core/bl-awesome/bl-bpip research passes, ranked attacks 1-7)",
+  "SPEC.md v6/v6.1/v6.2 sections (glob, regex refusal/template rules, flag-collision, batch flags) and Optimization wave note",
+  "results/strobe-opt/blood.json + go.json + rust.json (standings attacked, T1-T6 method, floors)",
+  "results/strobe-opt/bench_driver.py (strobe driver reused unchanged)",
+  "blood/main.blood read directly: serve_read, core_read/stream_read_out, sort_by_rel, walk_into, grep_lit_scan, re_search/find_cap, apply_regex_text"
+ ],
+ "plan_ref": "blood-challenge PLAN.md prior result 1 (ranked attacks: 1 T6 streaming serve-read, 2 pkg/regex Matcher spike gated on owner call, 3 glob sort fix, 4 grep/regex scratch hoisting, 5 T5 serve trim, 6 pkg/walk, 7 T1/T2 cold audit)",
+ "before_optwave": {
+  "T1": 10.26,
+  "T2": 12.81,
+  "T3": 2.91,
+  "T4": 2.93,
+  "T5": 2.75,
+  "T6": 4.2
+ },
+ "after": {
+  "timings_T1_T6_ms": {
+   "blood": {
+    "T1": 8.284,
+    "T2": 7.714,
+    "T3": 1.12,
+    "T4": 1.105,
+    "T5": 7.01,
+    "T6": 0.691,
+    "bare_noargs_ms": 7.354
+   },
+   "rust": {
+    "T1": 6.362,
+    "T2": 6.27,
+    "T3": 1.186,
+    "T4": 1.15,
+    "T5": 6.466,
+    "T6": 2.427,
+    "bare_noargs_ms": 5.796
+   },
+   "go": {
+    "T1": 9.095,
+    "T2": 8.34,
+    "T3": 1.163,
+    "T4": 1.202,
+    "T5": 6.626,
+    "T6": 2.963,
+    "bare_noargs_ms": 7.923
+   },
+   "old_python": {
+    "T1": 77.04,
+    "T2": 93.108,
+    "T3": 4.546,
+    "T4": 4.509,
+    "T5": 7.256,
+    "T6": 1.169,
+    "bare_noargs_ms": 86.261
+   }
+  },
+  "method": "quiet sequential medians x15, one wrapper at a time, same session blocks (blood, rust, go, old-python-before-pyopt), no CREATE_NO_WINDOW; T1 cold spawn+check small file; T2 cold read --head=100 on 200000-line big.txt; T3 batch24 (12 write + 12 replace-on-2line-files, per-op backup:false sync:false, payload diff:false) cold spawn with CLI --no-backup --no-fsync, per-op=total/24; T4 same diff on; T5 serve one spawn, 24 replace requests (backup:false sync:false) on 24 distinct ~630KB files regenerated per session, per-op=loop wall/24; T6 serve one spawn, 24 read head=100 on 24 distinct ~630KB files (15000 lines), per-op=loop wall/24. Fixture scale note: T3/T4 tiny-file fixtures make spawn amortization dominate (prior wave led T3/T4 with larger files); T5/T6 630KB serve fixtures match prior-wave old-python magnitudes (old T5 7.256 vs prior 5.31; old T6 1.169 vs prior 4.45 - exact prior file sizes unrecorded, same-session rival medians are the win oracle).",
+  "multiples_vs_old": {
+   "blood": {
+    "T1": 9.3,
+    "T2": 12.07,
+    "T3": 4.06,
+    "T4": 4.08,
+    "T5": 1.04,
+    "T6": 1.69
+   },
+   "rust": {
+    "T1": 12.11,
+    "T2": 14.85,
+    "T3": 3.83,
+    "T4": 3.92,
+    "T5": 1.12,
+    "T6": 0.48
+   },
+   "go": {
+    "T1": 8.47,
+    "T2": 11.16,
+    "T3": 3.91,
+    "T4": 3.75,
+    "T5": 1.1,
+    "T6": 0.39
+   },
+   "note": "same-session old-python-before-pyopt medians in this run; T5/T6 multiples are fixture-scale dependent (see method)"
+  },
+  "strobe_head2head": {
+   "rust": {
+    "read": {
+     "verdict": "worse (more)",
+     "margin_pct": 3.0,
+     "ci_pct": [
+      0.1,
+      5.0
+     ],
+     "base_us": 68601.0,
+     "head_us": 71066.0,
+     "pairs_mode": "auto",
+     "exit_code": 0,
+     "star_line": "★ cpu.work       68,601 µs  71,066 µs     +3%  +0.1% … +5%    more (small) (warned)"
+    },
+    "write": {
+     "verdict": "worse (more)",
+     "margin_pct": 2.0,
+     "ci_pct": [
+      0.3,
+      3.8
+     ],
+     "base_us": 154598.0,
+     "head_us": 156145.0,
+     "pairs_mode": "auto",
+     "exit_code": 0,
+     "star_line": "★ cpu.work       154,598 µs  156,145 µs  +2.0%  +0.3% … +3.8%  more (small) (warned)"
+    },
+    "edit": {
+     "verdict": "same (±2%)",
+     "margin_pct": -0.5,
+     "ci_pct": [
+      -1.8,
+      0.6
+     ],
+     "base_us": 132811.0,
+     "head_us": 131637.0,
+     "pairs_mode": "auto",
+     "exit_code": 0,
+     "star_line": "★ cpu.work       132,811 µs  131,637 µs  −0.5%  −1.8% … +0.6%  same (±2%) (warned)"
+    },
+    "regex_grep": {
+     "verdict": "better (less)",
+     "margin_pct": -9.0,
+     "ci_pct": [
+      -13.0,
+      -7.0
+     ],
+     "base_us": 172701.0,
+     "head_us": 156306.0,
+     "pairs_mode": "auto",
+     "exit_code": 0,
+     "star_line": "★ cpu.work       172,701 µs  156,306 µs    −9%  −13% … −7%     less (warned)"
+    },
+    "regex_replace": {
+     "verdict": "better (less)",
+     "margin_pct": -1.4,
+     "ci_pct": [
+      -2.4,
+      -0.2
+     ],
+     "base_us": 134599.0,
+     "head_us": 133607.0,
+     "pairs_mode": "auto",
+     "exit_code": 0,
+     "star_line": "★ cpu.work       134,599 µs  133,607 µs  −1.4%  −2.4% … −0.2%  less (small) (warned)"
+    },
+    "glob": {
+     "verdict": "better (less)",
+     "margin_pct": -27.4,
+     "ci_pct": [
+      -28.0,
+      -26.7
+     ],
+     "base_us": 101128.0,
+     "head_us": 73275.0,
+     "pairs_mode": "20 (one retry after --pairs auto refusal)",
+     "exit_code": 0,
+     "star_line": "★ cpu.work       101,128 µs  73,275 µs  −27.4%  −28.0% … −26.7%  less (warned)"
+    }
+   },
+   "go": {
+    "read": {
+     "verdict": "same (±2%)",
+     "margin_pct": -0.6,
+     "ci_pct": [
+      -1.8,
+      1.1
+     ],
+     "base_us": 73438.0,
+     "head_us": 73442.0,
+     "pairs_mode": "auto",
+     "exit_code": 0,
+     "star_line": "★ cpu.work       73,438 µs  73,442 µs    −0.6%  −1.8% … +1.1%      same (±2%) (warned)"
+    },
+    "write": {
+     "verdict": "same (±2%)",
+     "margin_pct": -1.1,
+     "ci_pct": [
+      -2.0,
+      0.4
+     ],
+     "base_us": 156800.0,
+     "head_us": 154729.0,
+     "pairs_mode": "auto",
+     "exit_code": 0,
+     "star_line": "★ cpu.work       156,800 µs  154,729 µs    −1.1%  −2.0% … +0.4%      same (±2%) (warned)"
+    },
+    "edit": {
+     "verdict": "same (±2%)",
+     "margin_pct": -0.7,
+     "ci_pct": [
+      -1.9,
+      0.6
+     ],
+     "base_us": 135511.0,
+     "head_us": 134408.0,
+     "pairs_mode": "auto",
+     "exit_code": 0,
+     "star_line": "★ cpu.work       135,511 µs  134,408 µs    −0.7%  −1.9% … +0.6%      same (±2%) (warned)"
+    },
+    "regex_grep": {
+     "verdict": "worse (more)",
+     "margin_pct": 16.0,
+     "ci_pct": [
+      13.0,
+      19.0
+     ],
+     "base_us": 135897.0,
+     "head_us": 158424.0,
+     "pairs_mode": "auto",
+     "exit_code": 0,
+     "star_line": "★ cpu.work       135,897 µs  158,424 µs    +16%  +13% … +19%      more (warned)"
+    },
+    "regex_replace": {
+     "verdict": "same (±2%)",
+     "margin_pct": 0.1,
+     "ci_pct": [
+      -1.5,
+      0.8
+     ],
+     "base_us": 136025.0,
+     "head_us": 135996.0,
+     "pairs_mode": "auto",
+     "exit_code": 0,
+     "star_line": "★ cpu.work       136,025 µs  135,996 µs    +0.1%  −1.5% … +0.8%      same (±2%) (warned)"
+    },
+    "glob": {
+     "verdict": "better (less)",
+     "margin_pct": -2.0,
+     "ci_pct": [
+      -6.0,
+      -1.0
+     ],
+     "base_us": 74932.0,
+     "head_us": 72553.0,
+     "pairs_mode": "auto",
+     "exit_code": 0,
+     "star_line": "★ cpu.work       74,932 µs  72,553 µs     −2%  −6% … −1%        less (small) (warned)"
+    }
+   }
+  },
+  "strobe_vs_baseline_old_python": {
+   "read": {
+    "verdict": "better (less)",
+    "margin_pct": -53.8,
+    "ci_pct": [
+     -54.4,
+     -52.6
+    ],
+    "star_line": "cpu.work 151,743 us base vs 70,202 us head, -53.8%"
+   },
+   "write": {
+    "verdict": "refused (Background) at --pairs auto (8/8 pairs) and on one --pairs 20 retry (19/20 pairs); opt wave had decided -32.0% in a quieter window"
+   },
+   "edit": {
+    "verdict": "better (less)",
+    "margin_pct": -38.2,
+    "ci_pct": [
+     -39.1,
+     -37.5
+    ],
+    "pairs_mode": "20 (one retry after --pairs auto Background refusal at 7/8 pairs)"
+   }
+  },
+  "wins": [
+   "T1 cold check vs go (blood 8.284ms < go 9.095ms; multiple 9.30x > 8.47x)",
+   "T2 cold read vs go (blood 7.714ms < go 8.340ms; multiple 12.07x > 11.16x)",
+   "T3 batch vs rust (blood 1.120ms/op < rust 1.186ms/op)",
+   "T3 batch vs go (blood 1.120ms/op < go 1.163ms/op)",
+   "T4 batch+diff vs rust (blood 1.105ms/op < rust 1.150ms/op)",
+   "T4 batch+diff vs go (blood 1.105ms/op < go 1.202ms/op)",
+   "T6 serve read vs rust (blood 0.691ms/op < rust 2.427ms/op)",
+   "T6 serve read vs go (blood 0.691ms/op < go 2.963ms/op)",
+   "strobe regex_grep vs rust DECIDED better (-9%, CI -13..-7)",
+   "strobe regex_replace vs rust DECIDED better (-1.4%, CI -2.4..-0.2)",
+   "strobe glob vs rust DECIDED better (-27.4%, CI -28.0..-26.7, --pairs 20 after auto refusal)",
+   "strobe glob vs go DECIDED better (-2%, CI -6..-1)"
+  ],
+  "losses": [
+   "T1 cold check vs rust (blood 8.284ms > rust 6.362ms; bare floors 7.354 vs 5.796ms this session)",
+   "T2 cold read vs rust (blood 7.714ms > rust 6.270ms; same bare-spawn gap, window logic at floor)",
+   "T5 serve replace vs rust (blood 7.010ms/op > rust 6.466ms/op on 630KB files regenerated per session)",
+   "T5 serve replace vs go (blood 7.010ms/op > go 6.626ms/op; big-file splits blood replace-present 6.72 vs go 7.18 vs rust 6.87 in-loop on regen files, session/AV variance dominates)",
+   "strobe read vs rust DECIDED worse (+3%, CI +0.1..+5)",
+   "strobe write vs rust DECIDED worse (+2.0%, CI +0.3..+3.8)",
+   "strobe regex_grep vs go DECIDED worse (+16%, CI +13..+19)"
+  ],
+  "ties_strobe_same": [
+   "strobe edit vs rust same (+/-2%): -0.5% (CI -1.8..+0.6)",
+   "strobe read vs go same: -0.6% (CI -1.8..+1.1)",
+   "strobe write vs go same: -1.1% (CI -2.0..+0.4)",
+   "strobe edit vs go same: -0.7% (CI -1.9..+0.6)",
+   "strobe regex_replace vs go same: +0.1% (CI -1.5..+0.8)"
+  ],
+  "floors": {
+   "T1": "bare no-args spawn this session: blood 7.354ms of T1 8.284ms, rust 5.796ms of 6.362ms, go 7.923ms of 9.095ms; check work itself is ~0.4-1.1ms over bare for every wrapper. No code lever moves runtime startup (phase-6 --opt z/s/--lto-full probe in SPEC.md already slower/tied); shipped flags --release --opt 3 --lto thin kept.",
+   "T2": "blood T2 7.714ms vs bare 7.354ms: 8KB guard + window bytes only (streaming path unchanged this wave); entire deficit to rust is the bare-spawn gap.",
+   "T3_T4": "one spawn amortized over 24 ops (~0.28-0.35ms/op at this session's spawn medians) + per-file first-touch open/read/decode + temp-write/close/rename; diff building skipped when diff:false (T4-T3 blood delta -0.015ms/op this session).",
+   "T5": "on 630KB files regenerated per session, first-touch cost dominates: hash-only serve bench on freshly regenerated files measured 5.30ms/op (blood) vs 0.69ms/op read-miss on settled 630KB files - freshly-written file scan/touch is the floor every wrapper pays; in-loop replace-present splits (regen files): blood 6.72, rust 6.87, go 7.18 ms/op (blood best in splits, timing-session medians reversed by variance).",
+   "T6": "serve miss = stat + whole-file read + sha256 (required for UNCHANGED stub) + byte-scan line count + window-only decode. Blood 0.691ms/op vs rust 2.427 / go 2.963 on 630KB files: rivals decode+split the whole file on miss; blood now scans bytes and decodes only the window. Remaining blood cost: 2 memchr passes for count over 630KB + validate + sha.",
+   "strobe_regex_grep_vs_go": "Go RE2 scans raw file bytes per file; blood decodes whole file + split_lines clones every line, then per-line VM prefilter+search. A byte-level VM scan variant (grep_vm_scan, loop 3) measured SLOWER cold (178.6ms vs 161.1ms driver wall median x7) and was reverted; remaining gap is per-line decode/split+VM overhead vs RE2 raw scan, not spawn (both spawns ~equal in cpu.work blocks)."
+  }
+ },
+ "attacks_applied": [
+  "Loop 1 (blood/main.blood only): serve_read_fast miss path (UTF-8 tier, windowed reads: whole-file sha + merged-cursor byte-scan line count + window-only decode; any other tier/doubt falls back to unchanged core_read with exact errors); cache_put in-place replace/push (was rebuild+clone-all per put); cache_retain_not_path scan-guard (no clone-rebuild when path absent); sort_by_rel insertion sort -> stable merge sort over pairs; required_prefix literal prefilter in re_search (byte find on line, fold only when needle ASCII) and in find_cap (candidate starts only where literal matches, char_eq semantics); anchored-start restriction (leading Save* then Bol non-multi tries start 0 only) in both; find_cap caps Mutex allocated once and reset per start (was per start); apply_regex_text replacement literal codepoints precomputed once (was chars_of per match per literal piece). First profile caught a quadratic find_byte rescan in count/extraction (T6 profile 0.999ms/op) - fixed same loop to merged independent cursors (0.352ms/op).",
+  "Loop 2: count_lines_b merged-cursor single pass (one find per break instead of two passes); has_nul_first per-byte Blood loop -> std.bytes.find_byte (identical semantics, all sniff paths). Profile head=100 miss 0.352 -> 0.332ms/op; T6 same-harness (79KB fixture, adjacent sessions) 0.507 -> 0.332ms/op.",
+  "Loop 3 (REVERTED after measurement): grep_vm_scan byte-segmented VM grep skipping decode/split for prefilter-miss lines. Cold driver-wall regex_grep median x7: loop3 178.6ms vs loop2 161.1ms - slower, reverted; source restored to loop2 exactly, rebuilt, probes re-passed. pkg/regex Matcher swap not taken: breaks stdlib-only single-file constraint (owner call in plan) and task allowed main.blood-only edits; VM kept and optimized instead.",
+  "Not taken (plan-ranked, with reasons): pkg/regex Matcher (owner dependency call; per-spawn compile cost unproven); pkg/walk (owner call + parity risk, glob already wins); T5 sequential trim beyond cache_retain guard (splits show blood at parity in-loop; remaining delta is first-touch floor + session variance); T1/T2 flag variants (phase-6 measured slower/tied, SPEC.md)."
+ ],
+ "gates": {
+  "gauntlet_blood_A1_A9": "9/9 PASS via import-runner (results/gauntlet.py ACCURACY, blood only, final source): A1-A9 all PASS, fails=[]",
+  "dash_probes": "replace FILE foo '->x' (no separator) rc0 content '->x bar\\n'; trailing '--coutn=1' rc2, file byte-identical",
+  "v6_spots": "glob CLI sorted 303 files rc0; regex CLI + batch op + serve op round-trips 'item_42 and item_7' -> 'ITEM_42 and ITEM_7'; serve regex dry_run diff/no-write; serve glob 303 sorted; serve grep dir+glob hits; refusals (a)\\1, (?=, (?> rc2 naming construct, files untouched",
+  "probe_suite": "34 checks PASS (dash, glob sort incl b.txt vs b/a.txt edge, regex grep prefilter/fold/anchored/alternation/refusals, CLI/batch/serve regex, serve-read vs CLI parity on CRLF/LF/lone-CR/mixed/BOM/empty/UTF-16/Latin-1/binary + UNCHANGED stub) + 5 serve-v6 checks PASS; run on final source after loop3 revert rebuild",
+  "build": "blood build editblood.main -o editblood.exe --release --opt 3 --lto thin rc0 (blood 0.0.22) from blood/ dir; package.blood untouched (3 lines, no deps); only blood/main.blood changed; no git operations"
+ },
+ "loops": 3,
+ "loop_notes": [
+  "Loop 0 baseline (own harness, 79KB serve fixtures): blood T1 9.525 T2 8.670 T3 1.347 T4 1.248 T5 1.294 T6 0.507, bare 8.157 (host noisy; bare ranged 6.80-8.99 across sessions).",
+  "Loop 1: T6 profile head100 miss 0.999 (quadratic bug) -> 0.352 after merged-cursor fix; same-harness T6 0.507 -> 0.332.",
+  "Loop 2: merged count + find_byte NUL scan; profile 0.352 -> 0.332.",
+  "Loop 3: grep_vm_scan reverted (178.6 vs 161.1ms cold grep); final binary = loop2 source rebuilt; strobe head-to-head (12 pairs) and baseline runs executed on loop2-source binary; final T1-T6 medians measured on loop2 binary in scaled-fixture session (blood/rust/go/old sequential blocks).",
+  "Strobe: 11 of 12 pairs decided at --pairs auto; blood-vs-rust glob refused at auto (Background) and decided -27.4% on the single --pairs 20 retry. Baseline write refused at auto and @20 (background); baseline read/edit decided (edit on @20 retry)."
+ ]
+}
