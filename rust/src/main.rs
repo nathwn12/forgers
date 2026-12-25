@@ -193,6 +193,242 @@ fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
+// ---------------- cross-process target locks ----------------
+// Read-modify-write on a target file is serialized across processes with an
+// OS-released lock: Windows LockFileEx byte lock (Unix flock fallback) on a
+// sidecar under %TEMP%\\forgers-locks keyed by sha256 of the canonical
+// absolute target path. A killed process closes its handle, so the OS drops
+// the lock and no stale lock can remain.
+
+#[cfg(windows)]
+#[repr(C)]
+struct LockOverlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    h_event: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+extern "system" {
+    fn LockFileEx(h: *mut std::ffi::c_void, flags: u32, reserved: u32, low: u32, high: u32, ov: *mut LockOverlapped) -> i32;
+    fn UnlockFileEx(h: *mut std::ffi::c_void, reserved: u32, low: u32, high: u32, ov: *mut LockOverlapped) -> i32;
+}
+
+fn lock_key_for_path(path: &str, parent_cache: &mut HashMap<PathBuf, PathBuf>) -> String {
+    let p = Path::new(path);
+    let parent = p
+        .parent()
+        .filter(|x| !x.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canon_parent = match parent_cache.get(parent) {
+        Some(c) => Some(c.clone()),
+        None => {
+            let c = std::fs::canonicalize(parent).ok();
+            if let Some(ref cp) = c {
+                parent_cache.insert(parent.to_path_buf(), cp.clone());
+            }
+            c
+        }
+    };
+    let abs: PathBuf = match canon_parent {
+        Some(cp) => match p.file_name() {
+            Some(name) => cp.join(name),
+            None => cp,
+        },
+        None => {
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map(|d| d.join(p))
+                    .unwrap_or_else(|_| p.to_path_buf())
+            }
+        }
+    };
+    let mut s = abs.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        s = s.to_lowercase();
+    }
+    sha256_hex(s.as_bytes())
+}
+
+// One shared lock file per process; each target key owns a 1-byte range at a
+// 48-bit offset derived from the key. LockFileEx on the same handle at
+// different offsets is independent, so acquiring a batch costs one open.
+#[cfg(windows)]
+fn lock_offset(key: &str) -> u64 {
+    u64::from_str_radix(&key[..12], 16).unwrap_or(0) & 0x0000_FFFF_FFFF_FFFF
+}
+
+#[cfg(windows)]
+static LOCK_HANDLE: std::sync::OnceLock<Result<std::fs::File, String>> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+fn global_lock_handle() -> Res<&'static std::fs::File> {
+    let r = LOCK_HANDLE.get_or_init(|| {
+        let dir = std::env::temp_dir().join("forgers-locks");
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create lock directory {}: {e}", dir.display()))?;
+        let lp = dir.join("targets.lock");
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&lp)
+            .map_err(|e| format!("cannot open lock file {}: {e}", lp.display()))
+    });
+    match r {
+        Ok(f) => Ok(f),
+        Err(e) => Err(e.clone()),
+    }
+}
+
+#[cfg(windows)]
+fn lock_byte(file: &std::fs::File, offset: u64) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    let mut ov = LockOverlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: offset as u32,
+        offset_high: (offset >> 32) as u32,
+        h_event: std::ptr::null_mut(),
+    };
+    // Blocking exclusive lock on the target's byte; released by Drop or by
+    // the OS when this process exits or is killed.
+    let ok = unsafe {
+        LockFileEx(file.as_raw_handle() as *mut std::ffi::c_void, 0x2, 0, 1, 0, &mut ov)
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn unlock_byte(file: &std::fs::File, offset: u64) {
+    use std::os::windows::io::AsRawHandle;
+    let mut ov = LockOverlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: offset as u32,
+        offset_high: (offset >> 32) as u32,
+        h_event: std::ptr::null_mut(),
+    };
+    unsafe {
+        UnlockFileEx(file.as_raw_handle() as *mut std::ffi::c_void, 0, 1, 0, &mut ov);
+    }
+}
+
+struct TargetLock {
+    #[cfg(windows)]
+    offset: u64,
+    #[cfg(all(unix, not(windows)))]
+    file: std::fs::File,
+}
+
+impl TargetLock {
+    fn acquire(path: &str) -> Res<TargetLock> {
+        let mut parent_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
+        let key = lock_key_for_path(path, &mut parent_cache);
+        Self::acquire_key(&key, path)
+    }
+
+    fn acquire_key(key: &str, path: &str) -> Res<TargetLock> {
+        #[cfg(windows)]
+        {
+            let file = global_lock_handle().map_err(|e| format!("{path}: {e}"))?;
+            let offset = lock_offset(key);
+            lock_byte(file, offset).map_err(|e| format!("{path}: cannot acquire lock: {e}"))?;
+            Ok(TargetLock { offset })
+        }
+        #[cfg(all(unix, not(windows)))]
+        {
+            let dir = std::env::temp_dir().join("forgers-locks");
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| format!("{path}: cannot create lock directory {}: {e}", dir.display()))?;
+            let lp = dir.join(format!("{key}.lock"));
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(&lp)
+                .map_err(|e| format!("{path}: cannot open lock file {}: {e}", lp.display()))?;
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn flock(fd: i32, op: i32) -> i32;
+            }
+            loop {
+                if unsafe { flock(file.as_raw_fd(), 2) } == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("{path}: cannot acquire lock: {err}"));
+            }
+            Ok(TargetLock { file })
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (key, path);
+            Ok(TargetLock {})
+        }
+    }
+}
+
+impl Drop for TargetLock {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            if let Some(Ok(file)) = LOCK_HANDLE.get() {
+                unlock_byte(file, self.offset);
+            }
+        }
+        #[cfg(all(unix, not(windows)))]
+        {
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn flock(fd: i32, op: i32) -> i32;
+            }
+            unsafe {
+                flock(self.file.as_raw_fd(), 8);
+            }
+        }
+    }
+}
+
+// Locks a set of target paths in sorted key order (deadlock-free).
+struct MultiLock {
+    #[allow(dead_code)]
+    locks: Vec<TargetLock>,
+}
+
+fn acquire_locks<'a, I: IntoIterator<Item = &'a str>>(paths: I) -> Res<MultiLock> {
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut parent_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
+    for p in paths {
+        if p.is_empty() {
+            continue;
+        }
+        let k = lock_key_for_path(p, &mut parent_cache);
+        if seen.insert(k.clone()) {
+            entries.push((k, p.to_string()));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut locks = Vec::with_capacity(entries.len());
+    for (k, p) in entries {
+        locks.push(TargetLock::acquire_key(&k, &p)?);
+    }
+    Ok(MultiLock { locks })
+}
+
 // ---------------- text / file helpers ----------------
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Enc {
@@ -5173,6 +5409,21 @@ fn run_batch(payload: &Value, cli_mode: Option<&str>, cli_dry: bool, cli_no_diff
     if mode != "sequential" && mode != "parallel" {
         return Err(format!("batch: unknown mode {mode:?}"));
     }
+    // Lock every path the batch can touch (rename sources and destinations
+    // included) in sorted lock-key order before any read or validation.
+    let mut touched: Vec<String> = Vec::new();
+    for op in ops_arr.iter() {
+        let kind = op_str_field(op, &["op"]).unwrap_or_default();
+        if let Some(p) = op_str_field(op, &["path", "file"]) {
+            touched.push(p);
+        }
+        if kind == "rename" {
+            if let Some(t) = op_str_field(op, &["to", "dest", "destination"]) {
+                touched.push(t);
+            }
+        }
+    }
+    let _locks = acquire_locks(touched.iter().map(|s| s.as_str()))?;
     let mut states: Vec<FileState> = Vec::new();
     let mut index_of: HashMap<String, usize> = HashMap::new();
     let mut actions: Vec<PhysAction> = Vec::new();
@@ -5429,6 +5680,7 @@ fn execute_op(req: &Value, cache: Option<&Arc<Mutex<ReadCache>>>) -> Res<String>
         "replace" | "json-set" | "set" | "write" | "append" | "toml-set" | "env-set" | "regex" => {
             let path = op_str_field(req, &["file", "path"])
                 .ok_or_else(|| "missing file".to_string())?;
+            let _lock = TargetLock::acquire(&path)?;
             let mut st = load_state(&path)?;
             st.backup = op_bool(req, "backup", true);
             st.sync = op_bool(req, "sync", true);
@@ -5444,6 +5696,7 @@ fn execute_op(req: &Value, cache: Option<&Arc<Mutex<ReadCache>>>) -> Res<String>
         "delete" => {
             let path = op_str_field(req, &["file", "path"])
                 .ok_or_else(|| "missing file".to_string())?;
+            let _lock = TargetLock::acquire(&path)?;
             if std::fs::symlink_metadata(&path).is_err() {
                 return Err(format!("{path}: file not found"));
             }
@@ -5465,6 +5718,7 @@ fn execute_op(req: &Value, cache: Option<&Arc<Mutex<ReadCache>>>) -> Res<String>
                 .ok_or_else(|| "missing file".to_string())?;
             let to = op_str_field(req, &["to", "dest"])
                 .ok_or_else(|| "missing to".to_string())?;
+            let _locks = acquire_locks([from.as_str(), to.as_str()])?;
             if std::fs::symlink_metadata(&from).is_err() {
                 return Err(format!("{from}: file not found"));
             }
@@ -5842,6 +6096,10 @@ fn cmd_replace(args: &[String]) -> i32 {
     } else {
         return cli_fail("replace needs NEW");
     };
+    let _lock = match TargetLock::acquire(&file) {
+        Ok(l) => l,
+        Err(e) => return cli_fail(&e),
+    };
     let (text, raw, enc) = match read_text(&file) {
         Ok(v) => v,
         Err(e) => return cli_fail(&e),
@@ -5909,6 +6167,10 @@ fn cmd_regex(args: &[String]) -> i32 {
     let file = parsed.pos[0].clone();
     let pattern = parsed.pos[1].clone();
     let repl = parsed.pos[2].clone();
+    let _lock = match TargetLock::acquire(&file) {
+        Ok(l) => l,
+        Err(e) => return cli_fail(&e),
+    };
     let (text, raw, enc) = match read_text(&file) {
         Ok(v) => v,
         Err(e) => return cli_fail(&e),
@@ -5963,6 +6225,10 @@ fn cmd_set(args: &[String]) -> i32 {
     let file = parsed.pos[0].clone();
     let key = parsed.pos[1].clone();
     let value = parsed.pos[2].clone();
+    let _lock = match TargetLock::acquire(&file) {
+        Ok(l) => l,
+        Err(e) => return cli_fail(&e),
+    };
     let (text, raw, enc) = match read_text(&file) {
         Ok(v) => v,
         Err(e) => return cli_fail(&e),
@@ -6180,6 +6446,10 @@ fn cmd_write(args: &[String]) -> i32 {
         Ok(t) => t,
         Err(c) => return c,
     };
+    let _lock = match TargetLock::acquire(&file) {
+        Ok(l) => l,
+        Err(e) => return cli_fail(&e),
+    };
     let mut enc = Enc::Utf8;
     let mut orig_raw: Option<Vec<u8>> = None;
     if Path::new(&file).exists() {
@@ -6220,6 +6490,10 @@ fn cmd_append(args: &[String]) -> i32 {
         return cli_fail("append needs FILE");
     }
     let file = parsed.pos[0].clone();
+    let _lock = match TargetLock::acquire(&file) {
+        Ok(l) => l,
+        Err(e) => return cli_fail(&e),
+    };
     let (text, raw, enc) = match read_text(&file) {
         Ok(v) => v,
         Err(e) => return cli_fail(&e),
@@ -6272,6 +6546,10 @@ fn cmd_toml_set(args: &[String]) -> i32 {
     let file = parsed.pos[0].clone();
     let key = parsed.pos[1].clone();
     let value = parsed.pos[2].clone();
+    let _lock = match TargetLock::acquire(&file) {
+        Ok(l) => l,
+        Err(e) => return cli_fail(&e),
+    };
     let (text, raw, enc) = match read_text_or_empty(&file) {
         Ok(v) => v,
         Err(e) => return cli_fail(&e),
@@ -6326,6 +6604,10 @@ fn cmd_env_set(args: &[String]) -> i32 {
     let file = parsed.pos[0].clone();
     let key = parsed.pos[1].clone();
     let value = parsed.pos[2].clone();
+    let _lock = match TargetLock::acquire(&file) {
+        Ok(l) => l,
+        Err(e) => return cli_fail(&e),
+    };
     let (text, raw, enc) = match read_text_or_empty(&file) {
         Ok(v) => v,
         Err(e) => return cli_fail(&e),
@@ -6377,6 +6659,10 @@ fn cmd_delete(args: &[String]) -> i32 {
         return cli_fail("delete needs FILE");
     }
     let file = parsed.pos[0].clone();
+    let _lock = match TargetLock::acquire(&file) {
+        Ok(l) => l,
+        Err(e) => return cli_fail(&e),
+    };
     if std::fs::symlink_metadata(&file).is_err() {
         return cli_fail(&format!("{file}: file not found"));
     }
@@ -6408,6 +6694,10 @@ fn cmd_rename(args: &[String]) -> i32 {
     }
     let from = parsed.pos[0].clone();
     let to = parsed.pos[1].clone();
+    let _locks = match acquire_locks([from.as_str(), to.as_str()]) {
+        Ok(l) => l,
+        Err(e) => return cli_fail(&e),
+    };
     if std::fs::symlink_metadata(&from).is_err() {
         return cli_fail(&format!("{from}: file not found"));
     }
@@ -6440,6 +6730,10 @@ fn cmd_strip_bom(args: &[String]) -> i32 {
     if parsed.pos.is_empty() {
         return cli_fail("strip-bom needs FILE...");
     }
+    let _locks = match acquire_locks(parsed.pos.iter().map(|s| s.as_str())) {
+        Ok(l) => l,
+        Err(e) => return cli_fail(&e),
+    };
     for path in &parsed.pos {
         let (text, raw, _) = match read_text(path) {
             Ok(v) => v,
