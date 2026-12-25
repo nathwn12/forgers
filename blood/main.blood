@@ -97,8 +97,36 @@ fn utf16_units(raw: Vec<u8>, le: bool) -> Vec<u16> {
     out
 }
 
+fn decode_utf16_raw(raw: Vec<u8>, path: str, enc: EncKind) -> Decoded fails { Oops } {
+    let le: bool = enc is EncKind.Utf16Le
+    if (raw.len() - 2u64) % 2u64 == 1u64 {
+        fail Oops { msg: "${path}: cannot decode as utf-16 text" }
+    }
+    let units: Vec<u16> = utf16_units(raw, le)
+    match (try std.utf16.utf16_to_utf8_strict(units)) {
+        .Ok(t) => Decoded { text: t, enc: enc, bom: true },
+        .Err(_) => fail Oops { msg: "${path}: cannot decode as utf-16 text" },
+    }
+}
+
 fn decode_raw(raw: Vec<u8>, path: str) -> Decoded fails { Oops } {
-    decode_raw_enc(raw, path, sniff_enc(raw))?
+    if raw.len() >= 2u64 && raw[0u64] == 0xFFu8 && raw[1u64] == 0xFEu8 {
+        return decode_utf16_raw(raw, path, EncKind.Utf16Le)?
+    }
+    if raw.len() >= 2u64 && raw[0u64] == 0xFEu8 && raw[1u64] == 0xFFu8 {
+        return decode_utf16_raw(raw, path, EncKind.Utf16Be)?
+    }
+    let start: u64 = if has_utf8_bom(raw) { 3u64 } else { 0u64 }
+    let b: [u8] = raw
+    match (try std.text.from_utf8_slice(b[start..b.len()])) {
+        .Ok(t) => Decoded { text: t, enc: EncKind.Utf8, bom: start == 3u64 },
+        .Err(_) => {
+            if has_nul_first(raw, 8192u64) {
+                fail Oops { msg: "${path}: cannot decode as utf-8 text" }
+            }
+            Decoded { text: latin1_decode(raw), enc: EncKind.Latin1, bom: false }
+        },
+    }
 }
 
 fn decode_raw_enc(raw: Vec<u8>, path: str, enc: EncKind) -> Decoded fails { Oops } {
@@ -132,15 +160,34 @@ fn contains_nul_byte(text: str) -> bool {
 }
 
 fn decode_clean(raw: Vec<u8>, path: str) -> Decoded fails { Oops } {
-    let enc: EncKind = sniff_enc(raw)
-    if (enc is EncKind.Utf8) && has_nul_first(raw, 8192u64) {
+    if raw.len() >= 2u64 && raw[0u64] == 0xFFu8 && raw[1u64] == 0xFEu8 {
+        let dec: Decoded = decode_utf16_raw(raw, path, EncKind.Utf16Le)?
+        if contains_nul_byte(dec.text) {
+            fail Oops { msg: "${path}: binary file (refusing to decode as text)" }
+        }
+        return dec
+    }
+    if raw.len() >= 2u64 && raw[0u64] == 0xFEu8 && raw[1u64] == 0xFFu8 {
+        let dec: Decoded = decode_utf16_raw(raw, path, EncKind.Utf16Be)?
+        if contains_nul_byte(dec.text) {
+            fail Oops { msg: "${path}: binary file (refusing to decode as text)" }
+        }
+        return dec
+    }
+    if has_nul_first(raw, 8192u64) {
         fail Oops { msg: "${path}: binary file (refusing to decode as text)" }
     }
-    let dec: Decoded = decode_raw_enc(raw, path, enc)?
-    if (enc is EncKind.Utf16Le || enc is EncKind.Utf16Be) && contains_nul_byte(dec.text) {
-        fail Oops { msg: "${path}: binary file (refusing to decode as text)" }
+    let start: u64 = if has_utf8_bom(raw) { 3u64 } else { 0u64 }
+    let b: [u8] = raw
+    match (try std.text.from_utf8_slice(b[start..b.len()])) {
+        .Ok(t) => Decoded { text: t, enc: EncKind.Utf8, bom: start == 3u64 },
+        .Err(_) => {
+            if start > 0u64 {
+                fail Oops { msg: "${path}: cannot decode as utf-8 text" }
+            }
+            Decoded { text: latin1_decode(raw), enc: EncKind.Latin1, bom: false }
+        },
     }
-    dec
 }
 
 fn strip_feff(text: str) -> str {
@@ -435,8 +482,20 @@ fn resolve_effective(path: str) -> str needs { std.sys.Fs } fails { Oops } {
     }
 }
 
+fn str_has_feff_bom(text: str) -> bool {
+    let b: [u8] = text
+    b.len() >= 3u64 && b[0u64] == 0xEFu8 && b[1u64] == 0xBBu8 && b[2u64] == 0xBFu8
+}
+
 fn write_atomic(path: str, text: str, backup: bool, sync: bool, enc: EncKind, orig_raw: Vec<u8>, has_orig: bool) -> () needs { std.sys.Fs } fails { Oops } {
-    let data: Vec<u8> = encode_text(text, enc)?
+    let enc_owned: Vec<u8> = if enc is EncKind.Utf8 { Vec.new() } else { encode_text(text, enc)? }
+    let data: [u8] = if enc is EncKind.Utf8 {
+        let tb: [u8] = text
+        if str_has_feff_bom(text) { tb[3..tb.len()] } else { tb }
+    } else {
+        let ob: [u8] = enc_owned
+        ob
+    }
     // One lstat covers exists + symlink + nlink (the common non-symlink case
     // previously paid read_link + two stats here).
     let effective: str = path.clone()
@@ -461,14 +520,23 @@ fn write_atomic(path: str, text: str, backup: bool, sync: bool, enc: EncKind, or
         .Err(_) => (),
     }
     if backup && eff_exists {
-        let orig: Vec<u8> = if has_orig { orig_raw.clone() } else { rd_bytes(effective)? }
+        let orig_owned: Vec<u8> = if has_orig { Vec.new() } else { rd_bytes(effective)? }
+        let orig: [u8] = if has_orig {
+            let ob: [u8] = orig_raw
+            ob
+        } else {
+            let ob2: [u8] = orig_owned
+            ob2
+        }
         let bp: str = "${effective}.pre-edit.bak"
         match (try std.sys.Fs.write_atomic(bp, orig)) {
             .Ok(_) => (),
             .Err(e) => fail Oops { msg: "$e" },
         }
     }
-    mkdirs_parent(effective)
+    if !eff_exists {
+        mkdirs_parent(effective)
+    }
     if eff_exists && nlink > 1u64 {
         // Hardlinked target: write in place so every link observes the new
         // bytes (a temp+rename would silently break the link set).
@@ -496,7 +564,7 @@ fn write_atomic(path: str, text: str, backup: bool, sync: bool, enc: EncKind, or
         return ()
     }
     if sync {
-        match (try std.sys.Fs.write(effective, data)) {
+        match (try std.sys.Fs.write_durable(effective, data, std.os.SyncMode.Stable)) {
             .Ok(_) => (),
             .Err(e) => fail Oops { msg: "$e" },
         }
@@ -540,34 +608,44 @@ struct BatchAction {
     enc: EncKind = EncKind.Utf8,
 }
 
-fn state_for(path: str) -> FileState needs { std.sys.Fs } fails { Oops } {
-    if exists_b(path) {
-        let raw: Vec<u8> = rd_bytes(path)?
-        let dec: Decoded = decode_clean(raw, path)?
-        FileState {
-            path: path.clone(),
-            existed: true,
-            inmem: true,
-            orig_text: dec.text.clone(),
-            orig_raw: raw,
-            current: dec.text,
-            enc: dec.enc,
-            backup: true,
-            sync: true,
-        }
-    } else {
-        FileState {
-            path: path.clone(),
-            existed: false,
-            inmem: false,
-            orig_text: "",
-            orig_raw: Vec.new(),
-            current: "",
-            enc: EncKind.Utf8,
-            backup: true,
-            sync: true,
-        }
+fn state_for_opt(path: str, keep_orig: bool) -> FileState needs { std.sys.Fs } fails { Oops } {
+    match (try std.sys.Fs.read(path)) {
+        .Ok(raw) => {
+            let dec: Decoded = decode_clean(raw, path)?
+            let orig_t: str = if keep_orig { dec.text.clone() } else { "" }
+            FileState {
+                path: path.clone(),
+                existed: true,
+                inmem: true,
+                orig_text: orig_t,
+                orig_raw: raw,
+                current: dec.text,
+                enc: dec.enc,
+                backup: true,
+                sync: true,
+            }
+        },
+        .Err(e) => {
+            if exists_b(path) {
+                fail Oops { msg: "$e" }
+            }
+            FileState {
+                path: path.clone(),
+                existed: false,
+                inmem: false,
+                orig_text: "",
+                orig_raw: Vec.new(),
+                current: "",
+                enc: EncKind.Utf8,
+                backup: true,
+                sync: true,
+            }
+        },
     }
+}
+
+fn state_for(path: str) -> FileState needs { std.sys.Fs } fails { Oops } {
+    state_for_opt(path, true)?
 }
 
 fn check_op_hash(st: FileState, op: Op) -> () fails { Oops } {
@@ -617,6 +695,44 @@ fn count_ok(found: u64, kind: u8, n: i64) -> bool {
     if kind == 2u8 { f >= n } else { f == n }
 }
 
+fn replace_count_msg(spec: (u8, i64), found: u64) -> str {
+    let want: str = if spec.0 == 0u8 {
+        "any"
+    } else if spec.0 == 2u8 {
+        ">="
+    } else {
+        ""
+    }
+    let want_full: str = if spec.0 == 0u8 {
+        want
+    } else if spec.0 == 2u8 {
+        "${want}${spec.1}"
+    } else {
+        "${spec.1}"
+    }
+    "count guard failed (expected ${want_full}, found ${found})"
+}
+
+fn apply_replace_count(text: str, old: str, spec: (u8, i64)) -> u64 fails { Oops } {
+    if old.len() == 0u64 {
+        fail Oops { msg: "replace: old must not be empty" }
+    }
+    let hay: [u8] = text
+    let ned: [u8] = old
+    let pos: u64 = 0u64
+    let found: u64 = 0u64
+    loop {
+        let at: u64 = find_sub(hay, ned, pos)
+        if at >= hay.len() { break }
+        found += 1u64
+        pos = at + ned.len()
+    }
+    if !count_ok(found, spec.0, spec.1) {
+        fail Oops { msg: replace_count_msg(spec, found) }
+    }
+    found
+}
+
 fn apply_replace_text(text: str, old: str, new: str, spec: (u8, i64)) -> (str, u64) fails { Oops } {
     if old.len() == 0u64 {
         fail Oops { msg: "replace: old must not be empty" }
@@ -627,6 +743,14 @@ fn apply_replace_text(text: str, old: str, new: str, spec: (u8, i64)) -> (str, u
     let ned: [u8] = old
     let rep: [u8] = new
     let built: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cap_hint: u64 = hay.len()
+    if spec.0 == 1u8 && spec.1 > 0i64 {
+        let nrep: u64 = spec.1.to_u64()
+        if nrep <= 1048576u64 {
+            cap_hint = hay.len() + nrep * rep.len()
+        }
+    }
+    built.grow(cap_hint)
     let bpos: u64 = 0u64
     let found: u64 = 0u64
     loop {
@@ -641,23 +765,12 @@ fn apply_replace_text(text: str, old: str, new: str, spec: (u8, i64)) -> (str, u
         bpos = at + ned.len()
     }
     if !count_ok(found, spec.0, spec.1) {
-        let want: str = if spec.0 == 0u8 {
-            "any"
-        } else if spec.0 == 2u8 {
-            ">="
-        } else {
-            ""
-        }
-        let want_full: str = if spec.0 == 0u8 {
-            want
-        } else if spec.0 == 2u8 {
-            "${want}${spec.1}"
-        } else {
-            "${spec.1}"
-        }
-        fail Oops { msg: "count guard failed (expected ${want_full}, found ${found})" }
+        fail Oops { msg: replace_count_msg(spec, found) }
     }
-    (std.text.from_utf8_lossy(built.view_of()), found)
+    match (try built.into_str()) {
+        .Ok(t) => (t, found),
+        .Err(_) => fail Oops { msg: "replace: result is not valid utf-8" },
+    }
 }
 
 fn jfield(v: std.json.Value, key: str) -> Option<std.json.Value> {
@@ -1086,8 +1199,18 @@ fn parse_json_tolerant(text: str) -> (std.json.Value, bool) fails { Oops } {
     }
 }
 
+fn path_is_json(path: str) -> bool {
+    let b: [u8] = path
+    let n: u64 = b.len()
+    if n < 5u64 { return false }
+    let p: u64 = n - 5u64
+    let c0: u8 = b[p]
+    if c0 != 46u8 { return false }
+    ascii_lower_b(b[p + 1u64]) == 106u8 && ascii_lower_b(b[p + 2u64]) == 115u8 && ascii_lower_b(b[p + 3u64]) == 111u8 && ascii_lower_b(b[p + 4u64]) == 110u8
+}
+
 fn check_json_path(path: str, text: str) -> () fails { Oops } {
-    if ascii_lower(path).ends_with(".json") {
+    if path_is_json(path) {
         match (try std.json.Value.parse(text)) {
             .Ok(_) => (),
             .Err(e) => {
@@ -1498,6 +1621,7 @@ struct Op {
     has_input: bool = false,
     cwd: str = "",
     dry_run: bool = false,
+    count_only: bool = false,
     echo_text: str = "",
     to_path: str = "",
     has_to_path: bool = false,
@@ -2458,16 +2582,27 @@ fn apply_to_state(mut st: FileState, op: Op) -> u64 needs { std.sys.Fs } fails {
         }
         let old_f: str = to_file_nl(old_t, crlf)
         let new_f: str = to_file_nl(new_t, crlf)
-        let res = try {
-            let spec = parse_count_spec(op.count_spec)?
-            apply_replace_text(st.current, old_f, new_f, spec)?
-        }
-        match res {
-            .Ok(pair) => {
-                st.current = pair.0
-                found = pair.1
-            },
-            .Err(e) => fail Oops { msg: "${st.path}: ${e.msg}" },
+        if op.count_only && !path_is_json(st.path) && !(st.enc is EncKind.Latin1) {
+            let res0 = try {
+                let spec0 = parse_count_spec(op.count_spec)?
+                apply_replace_count(st.current, old_f, spec0)?
+            }
+            match res0 {
+                .Ok(n0) => found = n0,
+                .Err(e) => fail Oops { msg: "${st.path}: ${e.msg}" },
+            }
+        } else {
+            let res = try {
+                let spec = parse_count_spec(op.count_spec)?
+                apply_replace_text(st.current, old_f, new_f, spec)?
+            }
+            match res {
+                .Ok(pair) => {
+                    st.current = pair.0
+                    found = pair.1
+                },
+                .Err(e) => fail Oops { msg: "${st.path}: ${e.msg}" },
+            }
         }
     } else if kind == "regex" {
         if !st.inmem {
@@ -2569,7 +2704,7 @@ fn core_file_op(op: Op) -> str needs { std.sys.Fs } fails { Oops } {
     } else {
         let st: FileState = state_for(path)?
         let found: u64 = apply_to_state(mut st, op)?
-        write_atomic(st.path.clone(), st.current.clone(), st.backup, st.sync, st.enc, st.orig_raw.clone(), st.existed)?
+        write_atomic(st.path, st.current, st.backup, st.sync, st.enc, st.orig_raw, st.existed)?
     if kind == "write" {
         let bytes: Vec<u8> = encode_text(st.current, st.enc)?
         "written ${st.path} (${bytes.len()} bytes)"
@@ -3113,6 +3248,32 @@ fn line_bytes_str(b: [u8], s: u64, e: u64) -> str {
     }
 }
 
+fn count_breaks_b(b: [u8], from: u64, to: u64) -> u64 {
+    if from >= to { return 0u64 }
+    if std.bytes.find_byte(b, from, to, 13u8) >= to {
+        return std.bytes.count_byte(b[from..to], 10u8)
+    }
+    let total: u64 = 0u64
+    let i: u64 = from
+    while i < to {
+        let c: u8 = b[i]
+        if c == 10u8 || c == 13u8 {
+            total += 1u64
+            if c == 13u8 && i + 1u64 < to && b[i + 1u64] == 10u8 {
+                i += 1u64
+            }
+        }
+        i += 1u64
+    }
+    total
+}
+
+fn next_line_after_b(b: [u8], je: u64, n: u64) -> u64 {
+    if je >= n { return n }
+    if b[je] == 13u8 && je + 1u64 < n && b[je + 1u64] == 10u8 { return je + 2u64 }
+    je + 1u64
+}
+
 // Byte-level literal-line scan mirroring split_lines segmentation; only hit
 // lines are materialized as strings.
 fn grep_lit_scan(raw: Vec<u8>, start0: u64, p: str, ned: Vec<u8>, fold: bool, bol: bool, eol: bool, has_cap: bool, cap: u64, count0: u64, full: bool) -> (str, u64, bool) {
@@ -3122,6 +3283,46 @@ fn grep_lit_scan(raw: Vec<u8>, start0: u64, p: str, ned: Vec<u8>, fold: bool, bo
     let count: u64 = count0
     let truncated: bool = false
     if start0 >= n { return (frag, count, truncated) }
+    if !fold && !bol && !eol && ned.len() > 0u64 {
+        let pos: u64 = start0
+        let counted_to: u64 = start0
+        let breaks: u64 = 0u64
+        loop {
+            if pos >= n { break }
+            let at: u64 = std.bytes.find(b, pos, n, ned)
+            if at >= n { break }
+            let je: u64 = std.bytes.find_byte2(b, at, n, 10u8, 13u8)
+            if je < at + ned.len() {
+                let nx0: u64 = next_line_after_b(b, je, n)
+                if nx0 <= pos { break }
+                pos = nx0
+                continue
+            }
+            let ls: u64 = at
+            while ls > pos && b[ls - 1u64] != 10u8 && b[ls - 1u64] != 13u8 {
+                ls -= 1u64
+            }
+            breaks += count_breaks_b(b, counted_to, ls)
+            counted_to = ls
+            let lineno: u64 = breaks + 1u64
+            if has_cap && count >= cap {
+                truncated = true
+                return (frag, count, truncated)
+            }
+            if count > 0u64 { frag.push("\n") }
+            let line_str: str = line_bytes_str(b, ls, je)
+            let content: str = if full { line_str.clone() } else { elide_line(line_str) }
+            frag.push("${p}:${lineno}:")
+            frag.push(content)
+            count += 1u64
+            if je >= n { break }
+            let nx: u64 = next_line_after_b(b, je, n)
+            breaks += 1u64
+            counted_to = nx
+            pos = nx
+        }
+        return (frag, count, truncated)
+    }
     let ls: u64 = start0
     let lineno: u64 = 1u64
     loop {
@@ -3176,50 +3377,45 @@ fn grep_pre_scan(raw: Vec<u8>, start0: u64, p: str, rx: Regex, pre: Vec<u8>, has
     let frag: str = ""
     let count: u64 = count0
     let truncated: bool = false
-    let ls: u64 = start0
-    let lineno: u64 = 1u64
-    let scan: u64 = start0
+    if start0 >= n || pre.len() == 0u64 { return (frag, count, truncated) }
+    let pos: u64 = start0
+    let counted_to: u64 = start0
+    let breaks: u64 = 0u64
     loop {
-        if scan >= n { break }
-        let hit: u64 = std.bytes.find(b, scan, n, pre)
+        if pos >= n { break }
+        let hit: u64 = std.bytes.find(b, pos, n, pre)
         if hit >= n { break }
-        let j: u64 = hit
-        loop {
-            if ls > hit { break }
-            let jn: u64 = std.bytes.find_byte(b, ls, n, 10u8)
-            let jlim: u64 = if jn < n { jn } else { n }
-            let jr: u64 = std.bytes.find_byte(b, ls, jlim, 13u8)
-            j = if jr < jlim { jr } else { jn }
-            if j > hit || j >= n { break }
-            if b[j] == 13u8 && j + 1u64 < n && b[j + 1u64] == 10u8 {
-                ls = j + 2u64
-            } else {
-                ls = j + 1u64
+        let je: u64 = std.bytes.find_byte2(b, hit, n, 10u8, 13u8)
+        if je < hit + pre.len() {
+            let nx0: u64 = next_line_after_b(b, je, n)
+            if nx0 <= pos { break }
+            pos = nx0
+            continue
+        }
+        let ls: u64 = hit
+        while ls > pos && b[ls - 1u64] != 10u8 && b[ls - 1u64] != 13u8 {
+            ls -= 1u64
+        }
+        breaks += count_breaks_b(b, counted_to, ls)
+        counted_to = ls
+        let lineno: u64 = breaks + 1u64
+        let line_str: str = line_bytes_str(b, ls, je)
+        if re_search(rx, line_str, Vec.new(), false) {
+            if has_cap && count >= cap {
+                truncated = true
+                return (frag, count, truncated)
             }
-            lineno += 1u64
-            if ls > hit { break }
+            if count > 0u64 { frag.push("\n") }
+            let content: str = if full { line_str.clone() } else { elide_line(line_str) }
+            frag.push("${p}:${lineno}:")
+            frag.push(content)
+            count += 1u64
         }
-        if ls <= hit && j >= hit {
-            let line_str: str = line_bytes_str(b, ls, j)
-            if re_search(rx, line_str.clone(), Vec.new(), false) {
-                if has_cap && count >= cap {
-                    truncated = true
-                    return (frag, count, truncated)
-                }
-                if count > 0u64 { frag.push("\n") }
-                let content: str = if full { line_str.clone() } else { elide_line(line_str) }
-                frag.push("${p}:${lineno}:")
-                frag.push(content)
-                count += 1u64
-            }
-        }
-        if j >= n {
-            scan = n
-        } else if b[j] == 13u8 && j + 1u64 < n && b[j + 1u64] == 10u8 {
-            scan = j + 2u64
-        } else {
-            scan = j + 1u64
-        }
+        if je >= n { break }
+        let nx: u64 = next_line_after_b(b, je, n)
+        breaks += 1u64
+        counted_to = nx
+        pos = nx
     }
     (frag, count, truncated)
 }
@@ -4697,7 +4893,18 @@ fn memo_mark(memo: std.sync.Mutex<Memo>, pc: u64, pos: u64) {
 }
 
 fn memo_finish(mut m: Memo, pc: u64, pos: u64, r: bool) {
-    m.visiting = memo_without(m.visiting, pc, pos)
+    let n: u64 = m.visiting.len()
+    if n > 0u64 {
+        let last: (u64, u64) = m.visiting[n - 1u64]
+        if last.0 == pc && last.1 == pos {
+            match (try m.visiting.pop()) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        } else {
+            m.visiting = memo_without(m.visiting, pc, pos)
+        }
+    }
     if !r {
         m.failed.push((pc, pos))
     }
@@ -5161,12 +5368,104 @@ fn push_group_cps(mut out: Vec<u32>, text: Vec<u32>, caps: Vec<i64>, g: u64) {
     }
 }
 
+fn rx_digit_plus(rx: Regex) -> Option<Vec<u8>> {
+    let prog: Vec<RInstr> = rx.prog
+    let n: u64 = prog.len()
+    if n < 6u64 || rx.ngroups != 1u64 || rx.classes.len() != 1u64 { return .None }
+    let cl: RClass = rx.classes[0u64]
+    if cl.neg || cl.fold || cl.ranges.len() != 1u64 { return .None }
+    let rg: (u32, u32) = cl.ranges[0u64]
+    if rg.0 != 48u32 || rg.1 != 57u32 { return .None }
+    let L: u64 = n - 5u64
+    let lit: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < L {
+        match prog[i] {
+            RInstr.Ch { cp: c, fold: f } => {
+                if f || c >= 128u32 { return .None }
+                lit.push(c.to_u8())
+            },
+            _ => return .None,
+        }
+        i += 1u64
+    }
+    if lit.len() == 0u64 { return .None }
+    match prog[L] {
+        RInstr.Save { slot: s0 } => { if s0 != 2u64 { return .None } },
+        _ => return .None,
+    }
+    match prog[L + 1u64] {
+        RInstr.Class { idx: ix } => { if ix != 0u64 { return .None } },
+        _ => return .None,
+    }
+    match prog[L + 2u64] {
+        RInstr.Split { a, b } => {
+            if a != L + 1u64 || b != L + 3u64 { return .None }
+        },
+        _ => return .None,
+    }
+    match prog[L + 3u64] {
+        RInstr.Save { slot: s1 } => { if s1 != 3u64 { return .None } },
+        _ => return .None,
+    }
+    match prog[L + 4u64] {
+        RInstr.Match => (),
+        _ => return .None,
+    }
+    .Some(lit)
+}
+
+fn apply_regex_dig(lit: Vec<u8>, rlit: str, text: str, spec: (u8, i64)) -> (str, u64) fails { Oops } {
+    let hay: [u8] = text
+    let n: u64 = hay.len()
+    let rb: [u8] = rlit
+    let nb: [u8] = lit
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.grow(n)
+    let copy_from: u64 = 0u64
+    let pos: u64 = 0u64
+    let found: u64 = 0u64
+    loop {
+        if pos >= n { break }
+        let at: u64 = std.bytes.find(hay, pos, n, nb)
+        if at >= n { break }
+        let ds: u64 = at + nb.len()
+        if ds >= n || hay[ds] < 48u8 || hay[ds] > 57u8 {
+            pos = at + 1u64
+            continue
+        }
+        let de: u64 = ds + 1u64
+        while de < n && hay[de] >= 48u8 && hay[de] <= 57u8 { de += 1u64 }
+        out.push_bytes(hay[copy_from..at])
+        out.push_bytes(rb)
+        out.push_bytes(hay[ds..de])
+        found += 1u64
+        copy_from = de
+        pos = de
+    }
+    out.push_bytes(hay[copy_from..n])
+    if !count_ok(found, spec.0, spec.1) {
+        let want_full: str = if spec.0 == 0u8 { "any" } else if spec.0 == 2u8 { ">=${spec.1}" } else { "${spec.1}" }
+        fail Oops { msg: "count guard failed (expected ${want_full}, found ${found})" }
+    }
+    match (try out.into_str()) {
+        .Ok(t) => (t, found),
+        .Err(_) => fail Oops { msg: "regex: result is not valid utf-8" },
+    }
+}
+
 fn apply_regex_text(text: str, pattern: str, repl: str, spec: (u8, i64)) -> (str, u64) fails { Oops } {
     if pattern.len() == 0u64 {
         fail Oops { msg: "regex: pattern must not be empty" }
     }
     let rx: Regex = re_compile(pattern, false)?
     let plan: ReplPlan = parse_repl(repl, rx)?
+    if plan.kinds.len() == 2u64 && plan.kinds[0u64] == 0u8 && plan.kinds[1u64] == 1u8 && plan.groups[1u64] == 1u64 {
+        match rx_digit_plus(rx) {
+            .Some(lit) => return apply_regex_dig(lit, plan.lits[0u64], text, spec)?,
+            .None => (),
+        }
+    }
     let litcps: Vec<Vec<u32>> = Vec.new()
     for ti0 in 0..plan.kinds.len() {
         if plan.kinds[ti0] == 0u8 {
@@ -5296,7 +5595,222 @@ fn line_cr_flags(text: str) -> Vec<bool> {
     out
 }
 
+struct LineSpan {
+    st: u64,
+    en: u64,
+    crf: bool,
+}
+
+fn line_spans(text: str) -> Vec<LineSpan> {
+    let b: [u8] = text
+    let n: u64 = b.len()
+    let out: Vec<LineSpan> = Vec.new()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c == 10u8 || c == 13u8 {
+            let crlf: bool = c == 13u8 && i + 1u64 < n && b[i + 1u64] == 10u8
+            out.push(LineSpan { st: start, en: i, crf: crlf })
+            if crlf {
+                i += 1u64
+            }
+            i += 1u64
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if start < n {
+        out.push(LineSpan { st: start, en: n, crf: false })
+    }
+    out
+}
+
+fn span_eq(t1: str, p1: LineSpan, t2: str, p2: LineSpan) -> bool {
+    let l1: u64 = p1.en - p1.st
+    if l1 != p2.en - p2.st { return false }
+    t1[p1.st..p1.en] == t2[p2.st..p2.en]
+}
+
+fn unified_diff_huge(path: str, old: str, new: str, full: bool) -> str {
+    if old == new { return "" }
+    let a: Vec<LineSpan> = line_spans(old)
+    let b: Vec<LineSpan> = line_spans(new)
+    let n: u64 = a.len()
+    let m: u64 = b.len()
+    let old_has_nl: bool = has_trailing_nl(old)
+    let new_has_nl: bool = has_trailing_nl(new)
+    let pre: u64 = 0u64
+    let suf: u64 = 0u64
+    let lines_equal: bool = false
+    let lim: u64 = if n < m { n } else { m }
+    while pre < lim && span_eq(old, a[pre], new, b[pre]) {
+        pre += 1u64
+    }
+    if pre == lim && n == m {
+        lines_equal = true
+    } else {
+        let lim2: u64 = if n - pre < m - pre { n - pre } else { m - pre }
+        while suf < lim2 && span_eq(old, a[n - 1u64 - suf], new, b[m - 1u64 - suf]) {
+            suf += 1u64
+        }
+    }
+    let only_nl_change: bool = lines_equal && old_has_nl != new_has_nl && n > 0u64
+    if lines_equal && !only_nl_change { return "" }
+    let ops: Vec<DiffOp> = Vec.new()
+    if only_nl_change {
+        pre = n - 1u64
+        ops.push(DiffOp { tag: 1u8, ai: 0u64, bj: 0u64 })
+        ops.push(DiffOp { tag: 2u8, ai: 0u64, bj: 0u64 })
+    } else {
+        let ni: u64 = n - pre - suf
+        let mj: u64 = m - pre - suf
+        if (ni + 1u64) * (mj + 1u64) > 16000000u64 {
+            for k in 0..ni {
+                ops.push(DiffOp { tag: 1u8, ai: k, bj: 0u64 })
+            }
+            for k in 0..mj {
+                ops.push(DiffOp { tag: 2u8, ai: 0u64, bj: k })
+            }
+        } else {
+            let w: u64 = mj + 1u64
+            let dp: Vec<u64> = Vec.new()
+            for _k in 0..(ni + 1u64) * w {
+                dp.push(0u64)
+            }
+            let i: u64 = ni
+            while i > 0u64 {
+                i -= 1u64
+                let j: u64 = mj
+                while j > 0u64 {
+                    j -= 1u64
+                    let v: u64 = if span_eq(old, a[pre + i], new, b[pre + j]) {
+                        dp[(i + 1u64) * w + j + 1u64] + 1u64
+                    } else if dp[(i + 1u64) * w + j] >= dp[i * w + j + 1u64] {
+                        dp[(i + 1u64) * w + j]
+                    } else {
+                        dp[i * w + j + 1u64]
+                    }
+                    dp[i * w + j] = v
+                }
+            }
+            let i2: u64 = 0u64
+            let j2: u64 = 0u64
+            while i2 < ni || j2 < mj {
+                if i2 < ni && j2 < mj && span_eq(old, a[pre + i2], new, b[pre + j2]) {
+                    ops.push(DiffOp { tag: 0u8, ai: i2, bj: j2 })
+                    i2 += 1u64
+                    j2 += 1u64
+                } else if j2 < mj && (i2 >= ni || dp[i2 * w + j2 + 1u64] > dp[(i2 + 1u64) * w + j2]) {
+                    ops.push(DiffOp { tag: 2u8, ai: i2, bj: j2 })
+                    j2 += 1u64
+                } else {
+                    ops.push(DiffOp { tag: 1u8, ai: i2, bj: j2 })
+                    i2 += 1u64
+                }
+            }
+        }
+    }
+    let total: u64 = pre + ops.len() + suf
+    let changes: Vec<u64> = Vec.new()
+    for i in 0..ops.len() {
+        if ops[i].tag != 0u8 {
+            changes.push(pre + i)
+        }
+    }
+    if changes.len() == 0u64 { return "" }
+    let out: str = "--- ${path}\n+++ ${path}\n"
+    let g: u64 = 0u64
+    while g < changes.len() {
+        let g_end: u64 = g
+        while g_end + 1u64 < changes.len() && changes[g_end + 1u64] - changes[g_end] - 1u64 <= 6u64 {
+            g_end += 1u64
+        }
+        let first_ch: u64 = changes[g]
+        let last_ch: u64 = changes[g_end]
+        let op_from: u64 = if first_ch > 3u64 { first_ch - 3u64 } else { 0u64 }
+        let op_to: u64 = if last_ch + 3u64 < total { last_ch + 3u64 } else { total - 1u64 }
+        let a_start: u64 = 0u64
+        let b_start: u64 = 0u64
+        for k in 0..op_from {
+            let tg: u8 = if k < pre || k >= pre + ops.len() { 0u8 } else { ops[k - pre].tag }
+            if tg != 2u8 { a_start += 1u64 }
+            if tg != 1u8 { b_start += 1u64 }
+        }
+        let a_count: u64 = 0u64
+        let b_count: u64 = 0u64
+        for k in op_from..op_to + 1u64 {
+            let tg: u8 = if k < pre || k >= pre + ops.len() { 0u8 } else { ops[k - pre].tag }
+            if tg != 2u8 { a_count += 1u64 }
+            if tg != 1u8 { b_count += 1u64 }
+        }
+        out.push("@@ -${fmt_range(a_start, a_count)} +${fmt_range(b_start, b_count)} @@\n")
+        for k in op_from..op_to + 1u64 {
+            if k < pre {
+                let sp0: LineSpan = a[k]
+                let content0: str = if full { old[sp0.st..sp0.en].clone() } else { elide_line(old[sp0.st..sp0.en].clone()) }
+                out.push(" ${content0}")
+                if sp0.crf { out.push("\r") }
+                out.push("\n")
+                if k == n - 1u64 && k == m - 1u64 && !old_has_nl && !new_has_nl {
+                    out.push("\\ No newline at end of file\n")
+                }
+            } else if k < pre + ops.len() {
+                let op: DiffOp = ops[k - pre]
+                let ai: u64 = pre + op.ai
+                let bj: u64 = pre + op.bj
+                if op.tag == 0u8 {
+                    let sp1: LineSpan = a[ai]
+                    let content1: str = if full { old[sp1.st..sp1.en].clone() } else { elide_line(old[sp1.st..sp1.en].clone()) }
+                    out.push(" ${content1}")
+                    if sp1.crf { out.push("\r") }
+                    out.push("\n")
+                    if ai == n - 1u64 && bj == m - 1u64 && !old_has_nl && !new_has_nl {
+                        out.push("\\ No newline at end of file\n")
+                    }
+                } else if op.tag == 1u8 {
+                    let sp2: LineSpan = a[ai]
+                    let content2: str = if full { old[sp2.st..sp2.en].clone() } else { elide_line(old[sp2.st..sp2.en].clone()) }
+                    out.push("-${content2}")
+                    if sp2.crf { out.push("\r") }
+                    out.push("\n")
+                    if ai == n - 1u64 && !old_has_nl {
+                        out.push("\\ No newline at end of file\n")
+                    }
+                } else {
+                    let sp3: LineSpan = b[bj]
+                    let content3: str = if full { new[sp3.st..sp3.en].clone() } else { elide_line(new[sp3.st..sp3.en].clone()) }
+                    out.push("+${content3}")
+                    if sp3.crf { out.push("\r") }
+                    out.push("\n")
+                    if bj == m - 1u64 && !new_has_nl {
+                        out.push("\\ No newline at end of file\n")
+                    }
+                }
+            } else {
+                let r: u64 = k - pre - ops.len()
+                let ai2: u64 = n - suf + r
+                let bj2: u64 = m - suf + r
+                let sp4: LineSpan = a[ai2]
+                let content4: str = if full { old[sp4.st..sp4.en].clone() } else { elide_line(old[sp4.st..sp4.en].clone()) }
+                out.push(" ${content4}")
+                if sp4.crf { out.push("\r") }
+                out.push("\n")
+                if ai2 == n - 1u64 && bj2 == m - 1u64 && !old_has_nl && !new_has_nl {
+                    out.push("\\ No newline at end of file\n")
+                }
+            }
+        }
+        g = g_end + 1u64
+    }
+    out
+}
+
 fn unified_diff(path: str, old: str, new: str, full: bool) -> str {
+    if old.len() + new.len() >= 1000000u64 {
+        return unified_diff_huge(path, old, new, full)
+    }
     if old == new { return "" }
     let a: Vec<str> = split_lines(old)
     let b: Vec<str> = split_lines(new)
@@ -5322,11 +5836,69 @@ fn unified_diff(path: str, old: str, new: str, full: bool) -> str {
         ops.push(DiffOp { tag: 1u8, ai: n - 1u64, bj: 0u64 })
         ops.push(DiffOp { tag: 2u8, ai: 0u64, bj: n - 1u64 })
     } else if (n + 1u64) * (m + 1u64) > 16000000u64 {
-        for i in 0..n {
-            ops.push(DiffOp { tag: 1u8, ai: i, bj: 0u64 })
+        // Trim common prefix/suffix lines first; LCS only the middle.
+        let pre: u64 = 0u64
+        let lim: u64 = if n < m { n } else { m }
+        while pre < lim && a[pre] == b[pre] {
+            pre += 1u64
         }
-        for j in 0..m {
-            ops.push(DiffOp { tag: 2u8, ai: 0u64, bj: j })
+        let suf: u64 = 0u64
+        let lim2: u64 = if n - pre < m - pre { n - pre } else { m - pre }
+        while suf < lim2 && a[n - 1u64 - suf] == b[m - 1u64 - suf] {
+            suf += 1u64
+        }
+        for k in 0..pre {
+            ops.push(DiffOp { tag: 0u8, ai: k, bj: k })
+        }
+        let ni: u64 = n - pre - suf
+        let mj: u64 = m - pre - suf
+        if (ni + 1u64) * (mj + 1u64) > 16000000u64 {
+            for k in 0..ni {
+                ops.push(DiffOp { tag: 1u8, ai: pre + k, bj: 0u64 })
+            }
+            for k in 0..mj {
+                ops.push(DiffOp { tag: 2u8, ai: 0u64, bj: pre + k })
+            }
+        } else {
+            let w: u64 = mj + 1u64
+            let dp: Vec<u64> = Vec.new()
+            for _k in 0..(ni + 1u64) * w {
+                dp.push(0u64)
+            }
+            let i: u64 = ni
+            while i > 0u64 {
+                i -= 1u64
+                let j: u64 = mj
+                while j > 0u64 {
+                    j -= 1u64
+                    let v: u64 = if a[pre + i] == b[pre + j] {
+                        dp[(i + 1u64) * w + j + 1u64] + 1u64
+                    } else if dp[(i + 1u64) * w + j] >= dp[i * w + j + 1u64] {
+                        dp[(i + 1u64) * w + j]
+                    } else {
+                        dp[i * w + j + 1u64]
+                    }
+                    dp[i * w + j] = v
+                }
+            }
+            let i2: u64 = 0u64
+            let j2: u64 = 0u64
+            while i2 < ni || j2 < mj {
+                if i2 < ni && j2 < mj && a[pre + i2] == b[pre + j2] {
+                    ops.push(DiffOp { tag: 0u8, ai: pre + i2, bj: pre + j2 })
+                    i2 += 1u64
+                    j2 += 1u64
+                } else if j2 < mj && (i2 >= ni || dp[i2 * w + j2 + 1u64] > dp[(i2 + 1u64) * w + j2]) {
+                    ops.push(DiffOp { tag: 2u8, ai: pre + i2, bj: pre + j2 })
+                    j2 += 1u64
+                } else {
+                    ops.push(DiffOp { tag: 1u8, ai: pre + i2, bj: pre + j2 })
+                    i2 += 1u64
+                }
+            }
+        }
+        for k in 0..suf {
+            ops.push(DiffOp { tag: 0u8, ai: n - suf + k, bj: m - suf + k })
         }
     } else {
         let w: u64 = m + 1u64
@@ -5701,9 +6273,8 @@ fn batch_apply_one(mut states: Map<str, FileState>, mut order: Vec<str>, mut act
 }
 
 fn write_state_only(states: Vec<FileState>, idx: u64) -> bool needs { std.sys.Fs } {
-    let st: FileState = states[idx].clone()
-    let has_orig: bool = st.existed && st.move_from.len() == 0u64
-    match (try write_atomic(st.path.clone(), st.current.clone(), st.backup, st.sync, st.enc, st.orig_raw.clone(), has_orig)) {
+    let has_orig: bool = states[idx].existed && states[idx].move_from.len() == 0u64
+    match (try write_atomic(states[idx].path, states[idx].current, states[idx].backup, states[idx].sync, states[idx].enc, states[idx].orig_raw, has_orig)) {
         .Ok(_) => true,
         .Err(_) => false,
     }
@@ -5866,7 +6437,7 @@ fn do_batch(cli: BatchCli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Ta
             }
             if st.inmem && (st.current != st.orig_text || !st.existed) {
                 if diff_enabled {
-                    diffs.push(unified_diff(st.path.clone(), st.orig_text.clone(), st.current.clone(), full_diff))
+                    diffs.push(unified_diff(st.path, st.orig_text, st.current, full_diff))
                 }
             }
         }
@@ -5883,7 +6454,7 @@ fn do_batch(cli: BatchCli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Ta
                 }
                 if st.current != st.orig_text || !st.existed {
                     let has_orig: bool = st.existed && st.move_from.len() == 0u64
-                    match (try write_atomic(st.path.clone(), st.current.clone(), st.backup, st.sync, st.enc, st.orig_raw.clone(), has_orig)) {
+                    match (try write_atomic(st.path, st.current, st.backup, st.sync, st.enc, st.orig_raw, has_orig)) {
                         .Ok(_) => (),
                         .Err(e) => fail Oops { msg: "batch: write failed: ${e.msg}" },
                     }
@@ -5901,7 +6472,7 @@ fn do_batch(cli: BatchCli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Ta
                 let st: FileState = v.to_owned()
                 if st.inmem && (st.current != st.orig_text || !st.existed) {
                     if diff_enabled {
-                        diffs.push(unified_diff(st.path.clone(), st.orig_text.clone(), st.current.clone(), full_diff))
+                        diffs.push(unified_diff(st.path, st.orig_text, st.current, full_diff))
                     }
                     changed.push(st)
                 }
@@ -5917,7 +6488,7 @@ fn do_batch(cli: BatchCli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Ta
         } else {
             for st0 in changed {
                 let st: FileState = st0.clone()
-                match (try write_atomic(st.path.clone(), st.current.clone(), st.backup, st.sync, st.enc, st.orig_raw.clone(), st.existed)) {
+                match (try write_atomic(st.path, st.current, st.backup, st.sync, st.enc, st.orig_raw, st.existed)) {
                     .Ok(_) => (),
                     .Err(e) => fail Oops { msg: "batch: write failed: ${e.msg}" },
                 }
@@ -5991,6 +6562,12 @@ fn cache_put(mut es: Vec<ReadEntry>, move entry: ReadEntry) {
 
 fn count_lines_b(b: [u8], start0: u64) -> u64 {
     let len: u64 = b.len()
+    if start0 >= len { return 0u64 }
+    if std.bytes.find_byte(b, start0, len, 13u8) >= len {
+        let nl: u64 = std.bytes.count_byte(b[start0..len], 10u8)
+        if b[len - 1u64] == 10u8 { return nl }
+        return nl + 1u64
+    }
     let total: u64 = 0u64
     let last_end: u64 = start0
     let np: u64 = std.bytes.find_byte(b, start0, len, 10u8)
@@ -6539,13 +7116,17 @@ fn hash_from_opts(opts: Map<str, str>) -> str {
     ""
 }
 
-fn apply_single(op: Op) -> (FileState, u64) needs { std.sys.Fs } fails { Oops } {
-    let st: FileState = state_for(op.path)?
+fn apply_single_opt(op: Op, keep_orig: bool) -> (FileState, u64) needs { std.sys.Fs } fails { Oops } {
+    let st: FileState = state_for_opt(op.path, keep_orig)?
     let found: u64 = match (try apply_to_state(mut st, op)) {
         .Ok(f) => f,
         .Err(e) => fail Oops { msg: "${e.msg}; file untouched" },
     }
     (st, found)
+}
+
+fn apply_single(op: Op) -> (FileState, u64) needs { std.sys.Fs } fails { Oops } {
+    apply_single_opt(op, true)?
 }
 
 fn h_replace(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
@@ -6589,12 +7170,13 @@ fn h_replace(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { O
     op.hash_prefix = hash_from_opts(opts)
     op.backup = !map_has_bool(bools, "--no-backup")
     op.sync = !map_has_bool(bools, "--no-fsync")
-    let (st, found): (FileState, u64) = apply_single(op)?
+    op.count_only = map_has_bool(bools, "--dry-run")
+    let (st, found): (FileState, u64) = apply_single_opt(op, false)?
     if map_has_bool(bools, "--dry-run") {
         out_str("${op.path}: dry-run OK, ${found} replacement(s) would apply\n")
         return 0u8
     }
-    write_atomic(st.path.clone(), st.current.clone(), st.backup, st.sync, st.enc, st.orig_raw.clone(), st.existed)?
+    write_atomic(st.path, st.current, st.backup, st.sync, st.enc, st.orig_raw, st.existed)?
     out_str("${op.path}: ${found} replacement(s) applied\n")
     0u8
 }
@@ -6623,7 +7205,7 @@ fn h_set(args: Vec<str>, kind: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fa
         out_str("${op.path}: dry-run OK, would set ${op.key}\n")
         return 0u8
     }
-    write_atomic(st.path.clone(), st.current.clone(), st.backup, st.sync, st.enc, st.orig_raw.clone(), st.existed)?
+    write_atomic(st.path, st.current, st.backup, st.sync, st.enc, st.orig_raw, st.existed)?
     out_str("${op.path}: set ${op.key}\n")
     0u8
 }
@@ -6688,8 +7270,8 @@ fn h_write(args: Vec<str>, kind: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
     op.backup = !map_has_bool(bools, "--no-backup")
     op.sync = !map_has_bool(bools, "--no-fsync")
     let src: str = op_text(op)?
-    let (st, _found): (FileState, u64) = apply_single(op)?
-    write_atomic(st.path.clone(), st.current.clone(), st.backup, st.sync, st.enc, st.orig_raw.clone(), st.existed)?
+    let (st, _found): (FileState, u64) = apply_single_opt(op, false)?
+    write_atomic(st.path, st.current, st.backup, st.sync, st.enc, st.orig_raw, st.existed)?
     if kind == "write" {
         let bytes: Vec<u8> = encode_text(st.current, st.enc)?
         let note: str = if st.enc is EncKind.Utf8 { "no BOM" } else { "with BOM" }
@@ -6793,13 +7375,13 @@ fn h_regex(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oop
     op.hash_prefix = hash_from_opts(opts)
     op.backup = !map_has_bool(bools, "--no-backup")
     op.sync = !map_has_bool(bools, "--no-fsync")
-    let (st, found): (FileState, u64) = apply_single(op)?
+    let (st, found): (FileState, u64) = apply_single_opt(op, map_has_bool(bools, "--dry-run"))?
     if map_has_bool(bools, "--dry-run") {
-        let diff: str = unified_diff(st.path.clone(), st.orig_text.clone(), st.current.clone(), false)
+        let diff: str = unified_diff(st.path, st.orig_text, st.current, false)
         out_str(diff)
         return 0u8
     }
-    write_atomic(st.path.clone(), st.current.clone(), st.backup, st.sync, st.enc, st.orig_raw.clone(), st.existed)?
+    write_atomic(st.path, st.current, st.backup, st.sync, st.enc, st.orig_raw, st.existed)?
     out_str("${op.path}: ${found} replacement(s) applied\n")
     0u8
 }
@@ -6924,8 +7506,7 @@ fn h_batch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Ta
     do_batch(cli)?
 }
 
-fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Oops } {
-    let argv: Vec<str> = all_args()
+fn run_cli_plain(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Oops } {
     if argv.len() == 0u64 {
         err_line("usage: editblood <replace|regex|glob|set|toml-set|env-set|batch|read|grep|hash|check|write|append|delete|rename|strip-bom|serve> ...")
         return 2u8
@@ -6980,26 +7561,42 @@ fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Proce
     if cmd == "strip-bom" {
         return h_strip(rest)?
     }
-    if cmd == "batch" {
-        return h_batch(rest)?
-    }
-    if cmd == "serve" {
-        if rest.len() > 0u64 {
-            fail Oops { msg: "serve takes no arguments" }
-        }
-        return do_serve()
-    }
     fail Oops { msg: "unknown command '${cmd}'" }
 }
 
+fn run_cli_task(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Oops } {
+    let cmd: str = argv[0u64].clone()
+    let rest: Vec<str> = Vec.new()
+    for i in 1..argv.len() {
+        rest.push(argv[i].clone())
+    }
+    if cmd == "batch" {
+        return h_batch(rest)?
+    }
+    if rest.len() > 0u64 {
+        fail Oops { msg: "serve takes no arguments" }
+    }
+    do_serve()
+}
+
+fn exit_of(r: Result<u8, Oops>) -> u8 needs { std.sys.Stdio } {
+    match r {
+        .Ok(rc) => rc,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("editblood: error: ${e.msg}")
+            2u8
+        },
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { std.tasks.PoolTasks } {
-        match (try run_cli()) {
-            .Ok(rc) => rc,
-            .Err(e) => {
-                std.sys.Stdio.eprintln("editblood: error: ${e.msg}")
-                2u8
-            },
+    let argv: Vec<str> = all_args()
+    let is_task: bool = argv.len() > 0u64 && (argv[0u64] == "batch" || argv[0u64] == "serve")
+    if is_task {
+        provide { std.tasks.PoolTasks } {
+            exit_of(try run_cli_task(argv))
         }
+    } else {
+        exit_of(try run_cli_plain(argv))
     }
 }
