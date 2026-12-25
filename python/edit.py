@@ -21,7 +21,7 @@ ENC = "utf-8"
 BOM = b"\xef\xbb\xbf"
 _UTF16_LE_BOM = b"\xff\xfe"
 _UTF16_BE_BOM = b"\xfe\xff"
-WRITE_OPS = ("replace", "json-set", "write", "append", "toml-set", "env-set")
+WRITE_OPS = ("replace", "json-set", "write", "append", "toml-set", "env-set", "regex")
 
 
 class OpError(Exception):
@@ -336,6 +336,105 @@ def apply_replace(text, old, new, count_spec, nl):
         want = "any" if kind == "any" else (f">={n}" if kind == "min" else str(n))
         raise OpError(f"count guard failed (expected {want}, found {found})")
     return text.replace(old, new), found
+
+
+def _compile_regex(pattern):
+    import re
+
+    try:
+        return re.compile(_translate_re_backrefs(pattern))
+    except re.error as e:
+        raise OpError(f"unsupported regex construct: {e}")
+
+
+def _parse_repl_tokens(repl, rx):
+    tokens = []
+    lit = []
+    i = 0
+    n = len(repl)
+
+    def flush():
+        if lit:
+            tokens.append(("lit", "".join(lit)))
+            lit.clear()
+
+    while i < n:
+        c = repl[i]
+        if c != "\\":
+            lit.append(c)
+            i += 1
+            continue
+        if i + 1 >= n:
+            raise OpError("unsupported regex construct: trailing backslash")
+        nxt = repl[i + 1]
+        if nxt == "\\":
+            lit.append("\\")
+            i += 2
+            continue
+        if nxt in "123456789":
+            g = int(nxt)
+            if g > rx.groups:
+                raise OpError(f"unsupported regex construct: \\{g}")
+            flush()
+            tokens.append(("group", g))
+            i += 2
+            continue
+        if nxt == "g":
+            if i + 2 < n and repl[i + 2] == "<":
+                j = repl.find(">", i + 3)
+                if j == -1:
+                    raise OpError("unsupported regex construct: \\g<")
+                name = repl[i + 3:j]
+                if name.isdigit():
+                    g = int(name)
+                    if g > rx.groups:
+                        raise OpError(f"unsupported regex construct: \\g<{name}>")
+                    flush()
+                    tokens.append(("group", g))
+                elif name in rx.groupindex:
+                    flush()
+                    tokens.append(("name", name))
+                else:
+                    raise OpError(f"unsupported regex construct: \\g<{name}>")
+                i = j + 1
+                continue
+            raise OpError("unsupported regex construct: \\g")
+        raise OpError(f"unsupported regex construct: \\{nxt}")
+    flush()
+    return tokens
+
+
+def apply_regex(text, pattern, repl, count_spec, nl):
+    if pattern is None or repl is None:
+        raise OpError("regex needs pattern and new")
+    if not isinstance(pattern, str):
+        pattern = str(pattern)
+    if not isinstance(repl, str):
+        repl = str(repl)
+    if pattern == "":
+        raise OpError("regex: pattern must not be empty")
+    pat = to_file_nl(pattern, nl)
+    repl_t = to_file_nl(repl, nl)
+    rx = _compile_regex(pat)
+    tokens = _parse_repl_tokens(repl_t, rx)
+
+    def _fn(m):
+        parts = []
+        for kind, val in tokens:
+            if kind == "lit":
+                parts.append(val)
+            else:
+                got = m.group(val)
+                parts.append(got if got is not None else "")
+        return "".join(parts)
+
+    found = sum(1 for _ in rx.finditer(text))
+    if not count_ok(found, count_spec):
+        kind, n = count_spec
+        want = "any" if kind == "any" else (f">={n}" if kind == "min" else str(n))
+        raise OpError(f"count guard failed (expected {want}, found {found})")
+    cur, made = rx.subn(_fn, text)
+    return cur, made
 
 
 _INT_RE = None
@@ -771,10 +870,155 @@ def _translate_re_backrefs(pattern):
     return "".join(out)
 
 
-def core_grep(pattern, files, ignore_case=False, max_matches=200, full=False):
+def _glob_match_segs(psegs, tsegs):
+    import fnmatch
+
+    memo = {}
+
+    def rec(i, j):
+        key = (i, j)
+        if key in memo:
+            return memo[key]
+        if i >= len(psegs):
+            res = j >= len(tsegs)
+        elif psegs[i] == "**":
+            res = False
+            for k in range(j, len(tsegs) + 1):
+                if rec(i + 1, k):
+                    res = True
+                    break
+        elif j >= len(tsegs):
+            res = False
+        elif not fnmatch.fnmatchcase(tsegs[j], psegs[i]):
+            res = False
+        else:
+            res = rec(i + 1, j + 1)
+        memo[key] = res
+        return res
+
+    return rec(0, 0)
+
+
+def _walk_files_rel(base):
+    if os.path.basename(os.path.normpath(base)).lower() == ".git":
+        return
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = [d for d in dirnames if d.lower() != ".git"]
+        for fn in filenames:
+            full = os.path.join(dirpath, fn)
+            if os.path.isfile(full):
+                rel = os.path.relpath(full, base).replace(os.sep, "/")
+                yield full, rel
+
+
+def core_glob(patterns, root="."):
+    if patterns is None:
+        return []
+    if isinstance(patterns, str):
+        patterns = [patterns]
+    results = set()
+    for raw in patterns:
+        pat = str(raw).replace("\\", "/")
+        if pat == "":
+            continue
+        is_abs = pat.startswith("/") or (len(pat) >= 2 and pat[0].isalpha() and pat[1] == ":")
+        if is_abs:
+            segs = pat.split("/")
+            gi = None
+            for idx, s in enumerate(segs):
+                if "*" in s or "?" in s or "[" in s:
+                    gi = idx
+                    break
+            if gi is None:
+                prefix = segs[:-1]
+                suffix = segs[-1:]
+            else:
+                prefix = segs[:gi]
+                suffix = segs[gi:]
+            suffix = [s for s in suffix if s != ""]
+            if not suffix:
+                continue
+            nonempty = [s for s in prefix if s != ""]
+            if pat.startswith("//"):
+                base = "//" + "/".join(nonempty)
+            elif pat.startswith("/"):
+                base = "/" + "/".join(nonempty)
+            else:
+                base = "/".join(nonempty)
+                if base.endswith(":"):
+                    base += "/"
+            if base == "":
+                base = "/"
+            slow = [s.lower() for s in suffix]
+            for full, rel in _walk_files_rel(base):
+                tsegs = [s.lower() for s in rel.split("/")]
+                if _glob_match_segs(slow, tsegs):
+                    results.add(full.replace("\\", "/"))
+        else:
+            p = pat
+            while p.startswith("./"):
+                p = p[2:]
+            segs = [s for s in p.split("/") if s != "" and s != "."]
+            if not segs:
+                continue
+            ups = 0
+            while segs and segs[0] == "..":
+                ups += 1
+                segs.pop(0)
+            if not segs:
+                continue
+            base = str(root) if root else "."
+            if ups:
+                base = os.path.normpath(os.path.join(base, *([".."] * ups)))
+                prefix_out = "../" * ups
+            else:
+                prefix_out = ""
+            slow = [s.lower() for s in segs]
+            for full, rel in _walk_files_rel(base):
+                tsegs = [s.lower() for s in rel.split("/")]
+                if _glob_match_segs(slow, tsegs):
+                    results.add(prefix_out + rel)
+    return sorted(results)
+
+
+def _expand_grep_paths(paths, glob_pat=None):
+    import fnmatch
+
+    out = []
+    g_lower = str(glob_pat).lower() if glob_pat else None
+    for p in paths:
+        sp = str(p)
+        if os.path.isdir(sp):
+            if os.path.basename(os.path.normpath(sp)).lower() == ".git":
+                continue
+            collected = []
+            for dirpath, dirnames, filenames in os.walk(sp):
+                dirnames[:] = [d for d in dirnames if d.lower() != ".git"]
+                for fn in filenames:
+                    full = os.path.join(dirpath, fn)
+                    rel = os.path.relpath(full, sp).replace(os.sep, "/")
+                    collected.append((rel, full, fn))
+            collected.sort(key=lambda t: t[0])
+            for rel, full, fn in collected:
+                if g_lower is not None and not (
+                    fnmatch.fnmatchcase(fn.lower(), g_lower)
+                    or fnmatch.fnmatchcase(rel.lower(), g_lower)
+                ):
+                    continue
+                out.append(full)
+        else:
+            out.append(sp)
+    return out
+
+
+def core_grep(pattern, files, ignore_case=False, max_matches=200, full=False, glob_pat=None):
     import re
 
-    rx = re.compile(_translate_re_backrefs(str(pattern)), re.IGNORECASE if ignore_case else 0)
+    try:
+        rx = re.compile(_translate_re_backrefs(str(pattern)), re.IGNORECASE if ignore_case else 0)
+    except re.error as e:
+        raise OpError(f"unsupported regex construct: {e}")
+    files = _expand_grep_paths(list(files), glob_pat)
     max_matches = int(max_matches)
     cap = max_matches if max_matches > 0 else None
     per_file = (cap + 1) if cap is not None else float("inf")
@@ -1422,6 +1666,28 @@ def apply_op_to_state(state, op, cache=None, actions=None):
         except OpError as e:
             raise OpError(f"{path}: {e}")
         state["current"] = cur
+    elif kind == "regex":
+        if not state["inmem"]:
+            raise OpError(f"{path}: file does not exist")
+        pattern = op.get("pattern")
+        if pattern is None:
+            pattern = op.get("old")
+        new = op.get("new")
+        if new is None:
+            new = op.get("repl")
+        if new is None:
+            new = op.get("replacement")
+        if pattern is None or new is None:
+            raise OpError(f"{path}: regex needs pattern and new")
+        if not isinstance(pattern, str):
+            pattern = str(pattern)
+        if not isinstance(new, str):
+            new = str(new)
+        try:
+            cur, found = apply_regex(state["current"], pattern, new, parse_count(op.get("count", "1")), nl)
+        except OpError as e:
+            raise OpError(f"{path}: {e}")
+        state["current"] = cur
     elif kind == "json-set":
         if not state["inmem"]:
             raise OpError(f"{path}: file does not exist")
@@ -1536,6 +1802,8 @@ def core_file_op(op):
         return f"appended {path}"
     if kind == "replace":
         return f"{found} replacement(s) in {path}"
+    if kind == "regex":
+        return f"{found} replacement(s) in {path}"
     return f"set {op.get('key')} in {path}"
 
 
@@ -1614,6 +1882,25 @@ def execute_op(op, _serve=False):
         if "echo" in op:
             return str(op["echo"])
         return str(op.get("message", ""))
+    if kind == "glob":
+        pats = op.get("patterns")
+        if pats is None:
+            pats = op.get("pattern")
+        if pats is None:
+            pats = []
+        if isinstance(pats, str):
+            pats = [pats]
+        root = op.get("root") or "."
+        return "\n".join(core_glob(pats, root))
+    if kind == "regex" and (op.get("dry_run") or op.get("dry-run")):
+        op2 = normalize_op(op)
+        p = op_path(op2)
+        if not p:
+            raise OpError("regex: missing file/path")
+        cache = {}
+        state = state_for(p, cache)
+        apply_op_to_state(state, op2, cache=cache)
+        return unified_diff(p, state["original_text"], state["current"])
     if kind in ("delete", "rename"):
         return core_file_op(op)
     if kind in WRITE_OPS:
@@ -1629,7 +1916,8 @@ def execute_op(op, _serve=False):
         ignore = bool(op.get("ignore_case") or op.get("i") or op.get("case_insensitive"))
         maxm = op.get("max", op.get("max_matches", 200))
         out, count, _, truncated = core_grep(
-            op.get("pattern", ""), op_files(op), ignore, maxm, full=bool(op.get("full", False))
+            op.get("pattern", ""), op_files(op), ignore, maxm,
+            full=bool(op.get("full", False)), glob_pat=op.get("glob"),
         )
         if truncated and out:
             cap_n = int(maxm)
@@ -2032,6 +2320,50 @@ def op_replace(args):
     return 0
 
 
+def op_regex(args):
+    pattern = getattr(args, "pattern", None)
+    repl = getattr(args, "repl", None)
+    extra = getattr(args, "pattern_repl", None) or []
+    if pattern is None and len(extra) >= 1:
+        pattern = extra[0]
+    if repl is None and len(extra) >= 2:
+        repl = extra[1]
+    if pattern is None or repl is None:
+        return fail("regex needs PATTERN REPL")
+    op = {
+        "op": "regex",
+        "path": args.file,
+        "pattern": pattern,
+        "new": repl,
+        "count": getattr(args, "count", "1"),
+        "hash": getattr(args, "hash_prefix", None),
+        "backup": not getattr(args, "no_backup", False),
+        "sync": not getattr(args, "no_fsync", False),
+    }
+    try:
+        cache = {}
+        state = state_for(args.file, cache)
+        found = apply_op_to_state(state, op)
+    except OpError as e:
+        return fail(f"{e}; file untouched")
+    if getattr(args, "dry_run", False):
+        _write_stdout(unified_diff(args.file, state["original_text"], state["current"]))
+        return 0
+    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"))
+    print(f"{args.file}: {found} replacement(s) applied")
+    return 0
+
+
+def op_glob(args):
+    pats = getattr(args, "patterns", None) or []
+    root = getattr(args, "root", None) or "."
+    results = core_glob(pats, root)
+    if not results:
+        return 1
+    _write_stdout("\n".join(results) + "\n")
+    return 0
+
+
 def op_json_set(args):
     op = {
         "op": "json-set",
@@ -2150,7 +2482,8 @@ def op_read(args):
 
 def op_grep(args):
     out, count, skipped, truncated = core_grep(
-        args.pattern, args.files, args.ignore_case, args.max, full=getattr(args, "full", False)
+        args.pattern, args.files, args.ignore_case, args.max,
+        full=getattr(args, "full", False), glob_pat=getattr(args, "glob", None),
     )
     if out:
         _write_stdout(out + "\n")
@@ -2433,7 +2766,7 @@ def _fast_read(rest):
 
 
 def _fast_grep(rest):
-    res = _split_flags(rest, {"--max", "--max-matches"}, {"--ignore-case", "--case-insensitive", "-i", "--full"})
+    res = _split_flags(rest, {"--max", "--max-matches", "--glob"}, {"--ignore-case", "--case-insensitive", "-i", "--full"})
     if res is None:
         return None
     pos, opts = res
@@ -2444,7 +2777,36 @@ def _fast_grep(rest):
     except ValueError:
         return None
     ignore = bool(opts.get("ignore_case") or opts.get("case_insensitive"))
-    return op_grep, _NS(pattern=pos[0], files=pos[1:], ignore_case=ignore, max=maxv, full=bool(opts.get("full", False)))
+    return op_grep, _NS(pattern=pos[0], files=pos[1:], ignore_case=ignore, max=maxv, full=bool(opts.get("full", False)), glob=opts.get("glob"))
+
+
+def _fast_glob(rest):
+    res = _split_flags(rest, {"--root"}, set())
+    if res is None:
+        return None
+    pos, opts = res
+    if not pos:
+        return None
+    return op_glob, _NS(patterns=pos, root=opts.get("root", "."))
+
+
+def _fast_regex(rest):
+    res = _split_flags(
+        rest,
+        {"--count", "--hash", "--hash-prefix", "--expect-hash"},
+        {"--dry-run", "--no-backup", "--no-fsync"},
+    )
+    if res is None:
+        return None
+    pos, opts = res
+    if len(pos) != 3:
+        return None
+    return op_regex, _NS(
+        file=pos[0], pattern=pos[1], repl=pos[2], pattern_repl=[],
+        count=opts.get("count", "1"), dry_run=bool(opts.get("dry_run", False)),
+        no_backup=bool(opts.get("no_backup", False)), no_fsync=bool(opts.get("no_fsync", False)),
+        hash_prefix=opts.get("hash_prefix"),
+    )
 
 
 def _fast_files(rest, fn):
@@ -2546,6 +2908,10 @@ def _fast_dispatch(argv):
         return _fast_read(rest)
     if cmd == "grep":
         return _fast_grep(rest)
+    if cmd == "glob":
+        return _fast_glob(rest)
+    if cmd == "regex":
+        return _fast_regex(rest)
     if cmd == "hash":
         return _fast_files(rest, op_hash)
     if cmd == "check":
@@ -2708,7 +3074,23 @@ def _main_argparse(argv=None):
     g.add_argument("--full", action="store_true")
     g.add_argument("--max", type=int, default=200)
     g.add_argument("--max-matches", dest="max", type=int, default=200)
+    g.add_argument("--glob", default=None, help="fnmatch on file name or walked-root-relative path")
     g.set_defaults(fn=op_grep)
+
+    gl = sub.add_parser("glob")
+    gl.add_argument("patterns", nargs="+")
+    gl.add_argument("--root", default=".")
+    gl.set_defaults(fn=op_glob)
+
+    rxp = sub.add_parser("regex")
+    rxp.add_argument("file")
+    rxp.add_argument("pattern_repl", nargs="*", help="PATTERN REPL (positional form)")
+    rxp.add_argument("--pattern", default=None)
+    rxp.add_argument("--repl", "--new", dest="repl", default=None)
+    rxp.add_argument("--count", default="1", help="N, >=N, or any (default 1)")
+    rxp.add_argument("--dry-run", action="store_true")
+    _add_write_flags(rxp)
+    rxp.set_defaults(fn=op_regex)
 
     hh = sub.add_parser("hash")
     hh.add_argument("files", nargs="+")

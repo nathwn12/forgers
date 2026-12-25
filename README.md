@@ -77,6 +77,17 @@ Rust wins 7 of 10 (spawn, cold-single, all three batch categories, daemon-hash, 
 - UTF-8, UTF-16LE/BE (BOM preserved), and Latin-1 round-trip. Binary content is refused for text ops, never mangled.
 - Writes through symlinks land on the target; hardlinked files are written in place so every name stays in sync.
 
+## Expansion (v6)
+
+All four engines implement the v6 expansion in [SPEC.md](SPEC.md):
+
+- `glob PATTERN... [--root=DIR]` lists matching files, one per line, sorted and deduplicated (`.git` skipped).
+- `regex FILE PATTERN REPL ...` is regex-replace with the same count/hash/backup/sync/dry-run guards as `replace`; the replacement supports `\1`–`\9`, `\g<name>`, and `\\` for a literal backslash.
+- `grep PATTERN PATH... [--glob=PATTERN]` recurses into directory arguments; `--glob` keeps only walked files whose name or walked-root-relative path matches.
+- `serve` gains `glob` and `regex` ops, serve `grep` gains a `glob` field, and batch gains a mutating `regex` op.
+
+Benchmarks for the v6 operations via strobe are pending; no timing claims are made for them yet.
+
 ## Layout
 
 ```

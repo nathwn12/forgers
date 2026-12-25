@@ -1604,10 +1604,10 @@ enum Node {
     Start,
     End,
     WordBoundary(bool),
-    Group(Box<Rx>),
+    Group { inner: Box<Rx>, index: usize, name: Option<String> },
     LookAhead(Box<Rx>, bool),
     LookBehind(Box<Rx>, bool),
-    Repeat { node: Box<Node>, min: u32, max: Option<u32> },
+    Repeat { node: Box<Node>, min: u32, max: Option<u32>, lazy: bool, possessive: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -1618,6 +1618,8 @@ struct Rx {
 struct RxParser {
     chars: Vec<char>,
     pos: usize,
+    ngroups: usize,
+    names: HashMap<String, usize>,
 }
 
 impl RxParser {
@@ -1692,14 +1694,20 @@ impl RxParser {
                 },
                 _ => break,
             };
-            node = Node::Repeat { node: Box::new(node), min, max };
-            // lazy '?' or possessive '+' suffixes do not change boolean match existence
-            if matches!(self.peek(), Some('?') | Some('+')) {
-                // only consume '?' as lazy marker when it directly follows a quantifier;
-                // '+' possessive likewise. A following atom starting with '?' is invalid
-                // regex in Python anyway, so consuming is safe enough here.
-                self.bump();
-            }
+            // lazy '?' or possessive '+' suffix directly follows the quantifier;
+            // record it (boolean grep ignores both, the capture matcher needs lazy)
+            let (lazy, possessive) = match self.peek() {
+                Some('?') => {
+                    self.bump();
+                    (true, false)
+                }
+                Some('+') => {
+                    self.bump();
+                    (false, true)
+                }
+                _ => (false, false),
+            };
+            node = Node::Repeat { node: Box::new(node), min, max, lazy, possessive };
         }
         Ok(node)
     }
@@ -1746,6 +1754,8 @@ impl RxParser {
             '(' => {
                 let mut lookahead: Option<bool> = None;
                 let mut lookbehind: Option<bool> = None;
+                let mut is_capture = true;
+                let mut cap_name: Option<String> = None;
                 if self.peek() == Some('?') {
                     // (?...) extensions
                     let save = self.pos;
@@ -1753,14 +1763,17 @@ impl RxParser {
                     match self.peek() {
                         Some(':') => {
                             self.bump();
+                            is_capture = false;
                         }
                         Some('=') => {
                             self.bump();
                             lookahead = Some(false);
+                            is_capture = false;
                         }
                         Some('!') => {
                             self.bump();
                             lookahead = Some(true);
+                            is_capture = false;
                         }
                         Some('<') => {
                             // (?<=...) (?<!...) lookbehind, or (?<name>...) named group
@@ -1770,27 +1783,42 @@ impl RxParser {
                                     let neg = self.peek() == Some('!');
                                     self.bump();
                                     lookbehind = Some(neg);
+                                    is_capture = false;
                                 }
                                 _ => {
+                                    let mut name = String::new();
                                     while let Some(ch) = self.bump() {
                                         if ch == '>' {
                                             break;
                                         }
+                                        name.push(ch);
                                     }
+                                    cap_name = Some(name);
                                 }
                             }
                         }
                         Some('P') => {
                             self.bump();
                             if self.eat('<') {
+                                let mut name = String::new();
                                 while let Some(ch) = self.bump() {
                                     if ch == '>' {
                                         break;
                                     }
+                                    name.push(ch);
                                 }
+                                cap_name = Some(name);
+                            } else if self.peek() == Some('=') {
+                                return Err("unsupported regex construct: backreference".to_string());
                             } else {
                                 self.pos = save;
                             }
+                        }
+                        Some('>') => {
+                            return Err("unsupported regex construct: atomic group".to_string());
+                        }
+                        Some('(') => {
+                            return Err("unsupported regex construct: conditional group".to_string());
                         }
                         _ => {
                             // inline flags like (?i) or (?i:...) : skip to ':' or ')'
@@ -1798,16 +1826,32 @@ impl RxParser {
                                 self.bump();
                             }
                             if self.eat(':') {
-                                // scoped flags: parse contents as group; flag semantics
-                                // (?i) ignored (case folding is global to the grep call)
+                                // scoped flags: contents parse as a non-capturing group;
+                                // flag semantics ignored (case folding is global)
+                                is_capture = false;
                             } else if self.eat(')') {
-                                return Ok(Node::Group(Box::new(Rx { alts: vec![Vec::new()] })));
+                                return Ok(Node::Group {
+                                    inner: Box::new(Rx { alts: vec![Vec::new()] }),
+                                    index: 0,
+                                    name: None,
+                                });
                             } else {
                                 self.pos = save;
                             }
                         }
                     }
                 }
+                // capture numbering follows opening-paren order
+                let index = if is_capture && lookahead.is_none() && lookbehind.is_none() {
+                    self.ngroups += 1;
+                    let idx = self.ngroups;
+                    if let Some(nm) = &cap_name {
+                        self.names.insert(nm.clone(), idx);
+                    }
+                    idx
+                } else {
+                    0
+                };
                 let inner = self.parse_alt(true)?;
                 if !self.eat(')') {
                     return Err("invalid regex: missing closing )".to_string());
@@ -1816,7 +1860,7 @@ impl RxParser {
                     Some(neg) => Ok(Node::LookBehind(Box::new(inner), neg)),
                     None => match lookahead {
                         Some(neg) => Ok(Node::LookAhead(Box::new(inner), neg)),
-                        None => Ok(Node::Group(Box::new(inner))),
+                        None => Ok(Node::Group { inner: Box::new(inner), index, name: cap_name }),
                     },
                 }
             }
@@ -1870,7 +1914,12 @@ impl RxParser {
                     None => Node::Char('x'),
                 }
             }
-            other => Node::Char(other),
+            other => {
+                if other.is_ascii_alphabetic() {
+                    return Err(format!("unsupported regex construct: \\{other}"));
+                }
+                Node::Char(other)
+            }
         })
     }
 
@@ -1936,13 +1985,22 @@ impl RxParser {
     }
 }
 
-fn rx_parse(pattern: &str) -> Res<Rx> {
-    let mut p = RxParser { chars: pattern.chars().collect(), pos: 0 };
+fn rx_parse_full(pattern: &str) -> Res<(Rx, usize, HashMap<String, usize>)> {
+    let mut p = RxParser {
+        chars: pattern.chars().collect(),
+        pos: 0,
+        ngroups: 0,
+        names: HashMap::new(),
+    };
     let rx = p.parse_alt(false)?;
     if p.pos != p.chars.len() {
         return Err("invalid regex: unexpected )".to_string());
     }
-    Ok(rx)
+    Ok((rx, p.ngroups, p.names))
+}
+
+fn rx_parse(pattern: &str) -> Res<Rx> {
+    Ok(rx_parse_full(pattern)?.0)
 }
 
 fn char_eq(a: char, b: char, icase: bool) -> bool {
@@ -2039,7 +2097,7 @@ fn node_ends(node: &Node, txt: &[char], pos: usize, icase: bool) -> BTreeSet<usi
                 out.insert(pos);
             }
         }
-        Node::Group(inner) => {
+        Node::Group { inner, .. } => {
             out.extend(rx_ends(inner, txt, pos, icase));
         }
         Node::LookAhead(inner, neg) => {
@@ -2060,7 +2118,7 @@ fn node_ends(node: &Node, txt: &[char], pos: usize, icase: bool) -> BTreeSet<usi
                 out.insert(pos);
             }
         }
-        Node::Repeat { node: inner, min, max } => {
+        Node::Repeat { node: inner, min, max, .. } => {
             let mut frontier: BTreeSet<usize> = BTreeSet::new();
             frontier.insert(pos);
             let mut seen: HashSet<BTreeSet<usize>> = HashSet::new();
@@ -2111,14 +2169,370 @@ fn rx_search(rx: &Rx, line: &str, icase: bool) -> bool {
     false
 }
 
+// ---------------- capture-aware matcher (regex replace, v6) ----------------
+// Priority-ordered ends: alternation left-to-right, greedy/lazy repeats per
+// their marker; a sequence fold preserves lexicographic backtracking order.
+type Caps = Vec<Option<(usize, usize)>>;
+
+fn dedup_states(states: Vec<(usize, Caps)>) -> Vec<(usize, Caps)> {
+    let mut out: Vec<(usize, Caps)> = Vec::new();
+    for st in states {
+        if !out.iter().any(|(p, c)| *p == st.0 && *c == st.1) {
+            out.push(st);
+        }
+    }
+    out
+}
+
+fn rx_ends_cap(rx: &Rx, txt: &[char], pos: usize, caps: &Caps) -> Vec<(usize, Caps)> {
+    let mut out: Vec<(usize, Caps)> = Vec::new();
+    for alt in &rx.alts {
+        let mut cur: Vec<(usize, Caps)> = vec![(pos, caps.clone())];
+        for node in alt {
+            let mut next: Vec<(usize, Caps)> = Vec::new();
+            for (p, c) in &cur {
+                next.extend(node_ends_cap(node, txt, *p, c));
+            }
+            cur = dedup_states(next);
+            if cur.is_empty() {
+                break;
+            }
+        }
+        out.extend(cur);
+    }
+    dedup_states(out)
+}
+
+fn node_ends_cap(node: &Node, txt: &[char], pos: usize, caps: &Caps) -> Vec<(usize, Caps)> {
+    match node {
+        Node::Char(c) => {
+            if pos < txt.len() && txt[pos] == *c {
+                vec![(pos + 1, caps.clone())]
+            } else {
+                Vec::new()
+            }
+        }
+        Node::Any => {
+            if pos < txt.len() && txt[pos] != '\n' {
+                vec![(pos + 1, caps.clone())]
+            } else {
+                Vec::new()
+            }
+        }
+        Node::Class { neg, ranges, kinds } => {
+            if pos < txt.len() && class_matches(txt[pos], *neg, ranges, kinds, false) {
+                vec![(pos + 1, caps.clone())]
+            } else {
+                Vec::new()
+            }
+        }
+        Node::Start => {
+            if pos == 0 {
+                vec![(pos, caps.clone())]
+            } else {
+                Vec::new()
+            }
+        }
+        Node::End => {
+            // Python `$` (no MULTILINE): end of text, or just before a final
+            // newline at the end of the text.
+            let at_end = pos == txt.len()
+                || (pos + 1 == txt.len() && txt[pos] == '\n')
+                || (pos + 2 == txt.len() && txt[pos] == '\r' && txt[pos + 1] == '\n');
+            if at_end {
+                vec![(pos, caps.clone())]
+            } else {
+                Vec::new()
+            }
+        }
+        Node::WordBoundary(want) => {
+            let before = pos > 0 && is_word_char(txt[pos - 1]);
+            let after = pos < txt.len() && is_word_char(txt[pos]);
+            if (before != after) == *want {
+                vec![(pos, caps.clone())]
+            } else {
+                Vec::new()
+            }
+        }
+        Node::Group { inner, index, .. } => {
+            let mut out: Vec<(usize, Caps)> = Vec::new();
+            for (end, mut c2) in rx_ends_cap(inner, txt, pos, caps) {
+                if *index >= 1 && *index < c2.len() {
+                    c2[*index] = Some((pos, end));
+                }
+                out.push((end, c2));
+            }
+            out
+        }
+        Node::LookAhead(inner, neg) => {
+            let res = rx_ends_cap(inner, txt, pos, caps);
+            if *neg {
+                if res.is_empty() {
+                    vec![(pos, caps.clone())]
+                } else {
+                    Vec::new()
+                }
+            } else if let Some((_, c2)) = res.into_iter().next() {
+                vec![(pos, c2)]
+            } else {
+                Vec::new()
+            }
+        }
+        Node::LookBehind(inner, neg) => {
+            let mut found: Option<Caps> = None;
+            for s in 0..=pos {
+                for (e, c2) in rx_ends_cap(inner, txt, s, caps) {
+                    if e == pos {
+                        found = Some(c2);
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            match (*neg, found) {
+                (false, Some(c2)) => vec![(pos, c2)],
+                (true, None) => vec![(pos, caps.clone())],
+                _ => Vec::new(),
+            }
+        }
+        Node::Repeat { node: inner, min, max, lazy, possessive } => {
+            if *possessive {
+                return Vec::new(); // refused earlier in apply_regex
+            }
+            let limit: usize = match max {
+                Some(mx) => *mx as usize,
+                None => (txt.len() + *min as usize + 2).max(*min as usize),
+            };
+            // levels[k] = states after exactly k repetitions; a zero-width
+            // repetition is kept for that level but never expanded further.
+            let mut levels: Vec<Vec<(usize, Caps)>> = vec![vec![(pos, caps.clone())]];
+            let mut dead: Vec<Vec<bool>> = vec![vec![false]];
+            for k in 0..limit {
+                let mut next: Vec<(usize, Caps)> = Vec::new();
+                let mut next_dead: Vec<bool> = Vec::new();
+                for (idx, (p, c)) in levels[k].iter().enumerate() {
+                    if dead[k][idx] {
+                        continue;
+                    }
+                    for (e, c2) in node_ends_cap(inner, txt, *p, c) {
+                        if !next.iter().any(|(ep, cp)| *ep == e && *cp == c2) {
+                            next.push((e, c2));
+                            next_dead.push(e == *p);
+                        }
+                    }
+                }
+                if next.is_empty() {
+                    break;
+                }
+                levels.push(next);
+                dead.push(next_dead);
+            }
+            let min_u = *min as usize;
+            let mut out: Vec<(usize, Caps)> = Vec::new();
+            if *lazy {
+                for lvl in levels.iter().skip(min_u) {
+                    out.extend(lvl.iter().cloned());
+                }
+            } else {
+                for lvl in levels.iter().skip(min_u).rev() {
+                    out.extend(lvl.iter().cloned());
+                }
+            }
+            out
+        }
+    }
+}
+
+fn rx_has_possessive(rx: &Rx) -> bool {
+    fn node_has(node: &Node) -> bool {
+        match node {
+            Node::Repeat { node: inner, possessive, .. } => *possessive || node_has(inner),
+            Node::Group { inner, .. } => rx_has_possessive(inner),
+            Node::LookAhead(inner, _) | Node::LookBehind(inner, _) => rx_has_possessive(inner),
+            _ => false,
+        }
+    }
+    rx.alts.iter().flat_map(|a| a.iter()).any(node_has)
+}
+
+enum ReplTok {
+    Lit(String),
+    Group(usize),
+    Name(String),
+}
+
+fn parse_repl_tokens(repl: &str, ngroups: usize, names: &HashMap<String, usize>) -> Res<Vec<ReplTok>> {
+    let chars: Vec<char> = repl.chars().collect();
+    let mut tokens: Vec<ReplTok> = Vec::new();
+    let mut lit = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c != '\\' {
+            lit.push(c);
+            i += 1;
+            continue;
+        }
+        if i + 1 >= chars.len() {
+            return Err("unsupported regex construct: trailing backslash".to_string());
+        }
+        let nxt = chars[i + 1];
+        if nxt == '\\' {
+            lit.push('\\');
+            i += 2;
+            continue;
+        }
+        if ('1'..='9').contains(&nxt) {
+            let g = nxt as usize - '0' as usize;
+            if g > ngroups {
+                return Err(format!("unsupported regex construct: \\{g}"));
+            }
+            if !lit.is_empty() {
+                tokens.push(ReplTok::Lit(std::mem::take(&mut lit)));
+            }
+            tokens.push(ReplTok::Group(g));
+            i += 2;
+            continue;
+        }
+        if nxt == 'g' {
+            if i + 2 < chars.len() && chars[i + 2] == '<' {
+                let mut j = i + 3;
+                while j < chars.len() && chars[j] != '>' {
+                    j += 1;
+                }
+                if j >= chars.len() {
+                    return Err("unsupported regex construct: \\g<".to_string());
+                }
+                let name: String = chars[i + 3..j].iter().collect();
+                let is_num = !name.is_empty() && name.chars().all(|c| c.is_ascii_digit());
+                if is_num {
+                    let g: usize = name.parse().unwrap_or(usize::MAX);
+                    if g > ngroups {
+                        return Err(format!("unsupported regex construct: \\g<{name}>"));
+                    }
+                    if !lit.is_empty() {
+                        tokens.push(ReplTok::Lit(std::mem::take(&mut lit)));
+                    }
+                    tokens.push(ReplTok::Group(g));
+                } else if names.contains_key(&name) {
+                    if !lit.is_empty() {
+                        tokens.push(ReplTok::Lit(std::mem::take(&mut lit)));
+                    }
+                    tokens.push(ReplTok::Name(name));
+                } else {
+                    return Err(format!("unsupported regex construct: \\g<{name}>"));
+                }
+                i = j + 1;
+                continue;
+            }
+            return Err("unsupported regex construct: \\g".to_string());
+        }
+        return Err(format!("unsupported regex construct: \\{nxt}"));
+    }
+    if !lit.is_empty() {
+        tokens.push(ReplTok::Lit(lit));
+    }
+    Ok(tokens)
+}
+
+fn normalize_unsupported(e: String) -> String {
+    if let Some(rest) = e.strip_prefix("unsupported regex construct:") {
+        format!("unsupported regex construct:{rest}")
+    } else if let Some(rest) = e.strip_prefix("invalid regex: ") {
+        format!("unsupported regex construct: {rest}")
+    } else {
+        format!("unsupported regex construct: {e}")
+    }
+}
+
+fn apply_regex(
+    text: &str,
+    pattern: &str,
+    repl: &str,
+    spec: &CountSpec,
+    spec_str: &str,
+    nl: &str,
+) -> Res<(String, usize)> {
+    if pattern.is_empty() {
+        return Err("regex: pattern must not be empty".to_string());
+    }
+    let pat_n = to_file_nl(pattern, nl);
+    let repl_n = to_file_nl(repl, nl);
+    let (rx, ngroups, names) = rx_parse_full(&pat_n).map_err(normalize_unsupported)?;
+    if rx_has_possessive(&rx) {
+        return Err("unsupported regex construct: possessive quantifier".to_string());
+    }
+    let tokens = parse_repl_tokens(&repl_n, ngroups, &names)?;
+    let txt: Vec<char> = text.chars().collect();
+    let empty_caps: Caps = vec![None; ngroups + 1];
+    let mut matches: Vec<(usize, usize, Caps)> = Vec::new();
+    let mut search_from = 0usize;
+    while search_from <= txt.len() {
+        let mut found_match: Option<(usize, usize, Caps)> = None;
+        for start in search_from..=txt.len() {
+            let ends = rx_ends_cap(&rx, &txt, start, &empty_caps);
+            if let Some((end, caps)) = ends.into_iter().next() {
+                found_match = Some((start, end, caps));
+                break;
+            }
+        }
+        let (s, e, caps) = match found_match {
+            Some(m) => m,
+            None => break,
+        };
+        matches.push((s, e, caps));
+        if e > s {
+            search_from = e;
+        } else {
+            search_from = e + 1;
+        }
+    }
+    let found = matches.len();
+    if !count_ok(found, spec) {
+        return Err(format!("count guard failed (expected {spec_str}, found {found})"));
+    }
+    let mut result = String::new();
+    let mut last = 0usize;
+    for (s, e, caps) in &matches {
+        result.extend(&txt[last..*s]);
+        for tok in &tokens {
+            match tok {
+                ReplTok::Lit(t) => result.push_str(t),
+                ReplTok::Group(g) => {
+                    if *g == 0 {
+                        result.extend(&txt[*s..*e]);
+                    } else if let Some(Some((gs, ge))) = caps.get(*g) {
+                        result.extend(&txt[*gs..*ge]);
+                    }
+                }
+                ReplTok::Name(nm) => {
+                    if let Some(idx) = names.get(nm) {
+                        if let Some(Some((gs, ge))) = caps.get(*idx) {
+                            result.extend(&txt[*gs..*ge]);
+                        }
+                    }
+                }
+            }
+        }
+        last = *e;
+    }
+    result.extend(&txt[last..]);
+    Ok((result, found))
+}
+
 fn core_grep(
     pattern: &str,
     files: &[String],
     ignore_case: bool,
     max_matches: usize,
     full: bool,
+    glob_pat: Option<&str>,
 ) -> Res<(String, usize, Vec<String>, bool)> {
     let rx = rx_parse(pattern)?;
+    let expanded: Vec<String> = expand_grep_paths(files, glob_pat);
+    let files: &[String] = &expanded;
     let mut out: Vec<String> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     let mut truncated = false;
@@ -2177,6 +2591,352 @@ fn core_grep(
     }
     let count = out.len();
     Ok((out.join("\n"), count, skipped, truncated))
+}
+
+// ---------------- glob + directory grep expansion (v6) ----------------
+fn norm_forward(p: &str) -> String {
+    let s = p.replace('\\', "/");
+    let mut rooted = false;
+    let mut unc = false;
+    let mut drive: Option<String> = None;
+    let mut rest: &str = &s;
+    if let Some(r) = rest.strip_prefix("//") {
+        rooted = true;
+        unc = true;
+        rest = r;
+    } else if rest.starts_with('/') {
+        rooted = true;
+        rest = &rest[1..];
+    } else if rest.len() >= 2 && rest.as_bytes()[1] == b':' && rest.as_bytes()[0].is_ascii_alphabetic() {
+        drive = Some(rest[..2].to_string());
+        rest = &rest[2..];
+        if let Some(r) = rest.strip_prefix('/') {
+            rooted = true;
+            rest = r;
+        }
+    }
+    let mut segs: Vec<String> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !segs.is_empty() && segs.last().map(|l| l.as_str()) != Some("..") {
+                    segs.pop();
+                } else if !rooted || drive.is_some() {
+                    segs.push("..".to_string());
+                }
+            }
+            _ => segs.push(seg.to_string()),
+        }
+    }
+    let mut out = String::new();
+    if unc {
+        out.push_str("//");
+    } else if rooted {
+        out.push('/');
+    }
+    if let Some(d) = drive {
+        out.push_str(&d);
+        if rooted && !unc {
+            out.push('/');
+        }
+    }
+    out.push_str(&segs.join("/"));
+    if out.is_empty() {
+        out.push('.');
+    }
+    out
+}
+
+fn basename_is_git(p: &str) -> bool {
+    let n = norm_forward(p);
+    match n.rsplit('/').next() {
+        Some(last) => last.eq_ignore_ascii_case(".git"),
+        None => false,
+    }
+}
+
+// Recursive file walk: yields (full path as constructed, root-relative path
+// with forward slashes). `.git` directories are always skipped; symlinked
+// directories are not descended, symlinked files are listed.
+fn walk_files_rel(base: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    if basename_is_git(base) {
+        return out;
+    }
+    let base_path = PathBuf::from(base);
+    fn rec(dir: &Path, base: &Path, out: &mut Vec<(String, String)>) {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(_) => return,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if is_dir {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.eq_ignore_ascii_case(".git") {
+                    continue;
+                }
+                rec(&path, base, out);
+            } else {
+                let is_file = std::fs::metadata(&path).map(|m| m.is_file()).unwrap_or(false);
+                if is_file {
+                    if let Ok(rel) = path.strip_prefix(base) {
+                        let rel_s = rel.to_string_lossy().replace('\\', "/");
+                        out.push((path.to_string_lossy().into_owned(), rel_s));
+                    }
+                }
+            }
+        }
+    }
+    rec(&base_path, &base_path, &mut out);
+    out
+}
+
+#[derive(Clone)]
+enum FnTok {
+    Star,
+    Any,
+    Ch(char),
+    Cls(bool, Vec<(char, char)>),
+}
+
+// Case-insensitive fnmatch over a whole string (`*` spans `/`, as in Python
+// fnmatchcase): `*`, `?`, `[...]` with `[!...]` negation.
+fn fnmatch_ci(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let mut toks: Vec<FnTok> = Vec::new();
+    let mut i = 0usize;
+    while i < p.len() {
+        match p[i] {
+            '*' => {
+                while i < p.len() && p[i] == '*' {
+                    i += 1;
+                }
+                toks.push(FnTok::Star);
+            }
+            '?' => {
+                toks.push(FnTok::Any);
+                i += 1;
+            }
+            '[' => {
+                let mut j = i + 1;
+                let mut neg = false;
+                if j < p.len() && p[j] == '!' {
+                    neg = true;
+                    j += 1;
+                }
+                let content_start = j;
+                if j < p.len() && p[j] == ']' {
+                    j += 1;
+                }
+                while j < p.len() && p[j] != ']' {
+                    j += 1;
+                }
+                if j >= p.len() {
+                    toks.push(FnTok::Ch('['));
+                    i += 1;
+                } else {
+                    let content: Vec<char> = p[content_start..j].to_vec();
+                    let mut ranges: Vec<(char, char)> = Vec::new();
+                    let mut k = 0usize;
+                    while k < content.len() {
+                        if k + 2 < content.len() && content[k + 1] == '-' {
+                            ranges.push((content[k], content[k + 2]));
+                            k += 3;
+                        } else {
+                            ranges.push((content[k], content[k]));
+                            k += 1;
+                        }
+                    }
+                    toks.push(FnTok::Cls(neg, ranges));
+                    i = j + 1;
+                }
+            }
+            c => {
+                toks.push(FnTok::Ch(c));
+                i += 1;
+            }
+        }
+    }
+    fn rec(
+        toks: &[FnTok],
+        t: &[char],
+        ti: usize,
+        si: usize,
+        memo: &mut HashMap<(usize, usize), bool>,
+    ) -> bool {
+        if let Some(&v) = memo.get(&(ti, si)) {
+            return v;
+        }
+        let res = if ti >= toks.len() {
+            si >= t.len()
+        } else {
+            match &toks[ti] {
+                FnTok::Star => rec(toks, t, ti + 1, si, memo) || (si < t.len() && rec(toks, t, ti, si + 1, memo)),
+                FnTok::Any => si < t.len() && rec(toks, t, ti + 1, si + 1, memo),
+                FnTok::Ch(c) => si < t.len() && t[si] == *c && rec(toks, t, ti + 1, si + 1, memo),
+                FnTok::Cls(neg, ranges) => {
+                    si < t.len()
+                        && (ranges.iter().any(|(lo, hi)| *lo <= t[si] && t[si] <= *hi) != *neg)
+                        && rec(toks, t, ti + 1, si + 1, memo)
+                }
+            }
+        };
+        memo.insert((ti, si), res);
+        res
+    }
+    rec(&toks, &t, 0, 0, &mut HashMap::new())
+}
+
+fn glob_segs_match(psegs: &[String], tsegs: &[String]) -> bool {
+    fn rec(
+        psegs: &[String],
+        tsegs: &[String],
+        i: usize,
+        j: usize,
+        memo: &mut HashMap<(usize, usize), bool>,
+    ) -> bool {
+        if let Some(&v) = memo.get(&(i, j)) {
+            return v;
+        }
+        let res = if i >= psegs.len() {
+            j >= tsegs.len()
+        } else if psegs[i] == "**" {
+            (j..=tsegs.len()).any(|k| rec(psegs, tsegs, i + 1, k, memo))
+        } else if j >= tsegs.len() {
+            false
+        } else if !fnmatch_ci(&psegs[i], &tsegs[j]) {
+            false
+        } else {
+            rec(psegs, tsegs, i + 1, j + 1, memo)
+        };
+        memo.insert((i, j), res);
+        res
+    }
+    rec(psegs, tsegs, 0, 0, &mut HashMap::new())
+}
+
+fn core_glob(patterns: &[String], root: &str) -> Vec<String> {
+    let mut results: BTreeSet<String> = BTreeSet::new();
+    for raw in patterns {
+        let pat = raw.replace('\\', "/");
+        if pat.is_empty() {
+            continue;
+        }
+        let is_abs = pat.starts_with('/')
+            || (pat.len() >= 2 && pat.as_bytes()[0].is_ascii_alphabetic() && pat.as_bytes()[1] == b':');
+        if is_abs {
+            let segs: Vec<&str> = pat.split('/').collect();
+            let gi = segs
+                .iter()
+                .position(|s| s.contains('*') || s.contains('?') || s.contains('['));
+            let (prefix, suffix_segs): (Vec<&str>, Vec<&str>) = match gi {
+                Some(idx) => (segs[..idx].to_vec(), segs[idx..].to_vec()),
+                None => {
+                    if segs.is_empty() {
+                        continue;
+                    }
+                    (segs[..segs.len() - 1].to_vec(), segs[segs.len() - 1..].to_vec())
+                }
+            };
+            let slow: Vec<String> = suffix_segs
+                .iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_lowercase())
+                .collect();
+            if slow.is_empty() {
+                continue;
+            }
+            let nonempty: Vec<&str> = prefix.iter().filter(|s| !s.is_empty()).copied().collect();
+            let mut base = if pat.starts_with("//") {
+                format!("//{}", nonempty.join("/"))
+            } else if pat.starts_with('/') {
+                format!("/{}", nonempty.join("/"))
+            } else {
+                let mut b = nonempty.join("/");
+                if b.ends_with(':') {
+                    b.push('/');
+                }
+                b
+            };
+            if base.is_empty() {
+                base = "/".to_string();
+            }
+            for (full, rel) in walk_files_rel(&base) {
+                let tsegs: Vec<String> = rel.split('/').map(|s| s.to_lowercase()).collect();
+                if glob_segs_match(&slow, &tsegs) {
+                    results.insert(full.replace('\\', "/"));
+                }
+            }
+        } else {
+            let mut p: &str = &pat;
+            while let Some(rest) = p.strip_prefix("./") {
+                p = rest;
+            }
+            let mut segs: Vec<String> = p
+                .split('/')
+                .filter(|s| !s.is_empty() && *s != ".")
+                .map(|s| s.to_string())
+                .collect();
+            if segs.is_empty() {
+                continue;
+            }
+            let mut ups = 0usize;
+            while !segs.is_empty() && segs[0] == ".." {
+                ups += 1;
+                segs.remove(0);
+            }
+            if segs.is_empty() {
+                continue;
+            }
+            let root_s: &str = if root.is_empty() { "." } else { root };
+            let (base, prefix_out): (String, String) = if ups > 0 {
+                let mut joined = root_s.replace('\\', "/");
+                for _ in 0..ups {
+                    joined.push_str("/..");
+                }
+                (norm_forward(&joined), "../".repeat(ups))
+            } else {
+                (root_s.to_string(), String::new())
+            };
+            let slow: Vec<String> = segs.iter().map(|s| s.to_lowercase()).collect();
+            for (_full, rel) in walk_files_rel(&base) {
+                let tsegs: Vec<String> = rel.split('/').map(|s| s.to_lowercase()).collect();
+                if glob_segs_match(&slow, &tsegs) {
+                    results.insert(format!("{prefix_out}{rel}"));
+                }
+            }
+        }
+    }
+    results.into_iter().collect()
+}
+
+fn expand_grep_paths(paths: &[String], glob_pat: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for sp in paths {
+        if Path::new(sp).is_dir() {
+            if basename_is_git(sp) {
+                continue;
+            }
+            let mut collected = walk_files_rel(sp);
+            collected.sort_by(|a, b| a.1.cmp(&b.1));
+            for (full, rel) in collected {
+                if let Some(g) = glob_pat {
+                    let fname = rel.rsplit('/').next().unwrap_or(&rel);
+                    if !fnmatch_ci(g, fname) && !fnmatch_ci(g, &rel) {
+                        continue;
+                    }
+                }
+                out.push(full);
+            }
+        } else {
+            out.push(sp.clone());
+        }
+    }
+    out
 }
 
 // ---------------- JSON op field helpers ----------------
@@ -2391,7 +3151,7 @@ fn apply_in_memory(st: &mut FileState, op: &Value) -> Res<String> {
             st.cur = Some(result);
             Ok(format!("set {key} in {}", st.path))
         }
-        "append" | "replace" | "json-set" | "set" => {
+        "append" | "replace" | "regex" | "json-set" | "set" => {
             if st.cur.is_none() {
                 return Err(format!("{}: file not found", st.path));
             }
@@ -2418,6 +3178,21 @@ fn apply_in_memory(st: &mut FileState, op: &Value) -> Res<String> {
                         .map_err(|e| format!("{}: count guard failed ({e})", st.path))?;
                     let (result, found) = apply_replace(cur, &old, &new, &spec, &spec_str, nl)
                         .map_err(|e| format!("{}: count guard failed ({e})", st.path))?;
+                    check_json(&st.path, &result)?;
+                    validate_encodable(&result, st.enc, &st.path)?;
+                    st.cur = Some(result);
+                    Ok(format!("{found} replacement(s) in {}", st.path))
+                }
+                "regex" => {
+                    let pattern = op_str_field(op, &["pattern", "old"])
+                        .ok_or_else(|| "missing pattern".to_string())?;
+                    let new = op_str_field(op, &["new", "repl", "replacement"])
+                        .ok_or_else(|| "missing new".to_string())?;
+                    let spec_str = op_count_spec_str(op);
+                    let spec = parse_count(&spec_str)
+                        .map_err(|e| format!("{}: count guard failed ({e})", st.path))?;
+                    let (result, found) = apply_regex(cur, &pattern, &new, &spec, &spec_str, nl)
+                        .map_err(|e| format!("{}: {e}", st.path))?;
                     check_json(&st.path, &result)?;
                     validate_encodable(&result, st.enc, &st.path)?;
                     st.cur = Some(result);
@@ -3216,7 +3991,48 @@ fn execute_op(req: &Value, cache: Option<&Arc<Mutex<ReadCache>>>) -> Res<String>
             Some(Value::Number(n)) => n.to_string(),
             Some(other) => other.to_string(),
         }),
-        "replace" | "json-set" | "set" | "write" | "append" | "toml-set" | "env-set" => {
+        "glob" => {
+            let mut pats: Vec<String> = Vec::new();
+            match req.get("patterns") {
+                Some(Value::Array(arr)) => {
+                    for v in arr {
+                        match v {
+                            Value::String(s) => pats.push(s.clone()),
+                            Value::Number(n) => pats.push(n.to_string()),
+                            _ => return Err("patterns must be strings".to_string()),
+                        }
+                    }
+                }
+                Some(Value::String(s)) => pats.push(s.clone()),
+                Some(Value::Null) | None => {
+                    if let Some(p) = op_str_field(req, &["pattern"]) {
+                        pats.push(p);
+                    }
+                }
+                Some(_) => return Err("patterns must be strings".to_string()),
+            }
+            let root = op_str_field(req, &["root"])
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| ".".to_string());
+            Ok(core_glob(&pats, &root).join("\n"))
+        }
+        "regex"
+            if op_bool(req, "dry_run", false)
+                || op_bool(req, "dry-run", false)
+                || op_bool(req, "dryRun", false) =>
+        {
+            let path = op_str_field(req, &["file", "path"])
+                .ok_or_else(|| "missing file".to_string())?;
+            let mut st = load_state(&path)?;
+            apply_in_memory(&mut st, req)?;
+            Ok(unified_diff(
+                &path,
+                st.orig_text.as_deref().unwrap_or(""),
+                st.cur.as_deref().unwrap_or(""),
+                op_bool(req, "full", false),
+            ))
+        }
+        "replace" | "json-set" | "set" | "write" | "append" | "toml-set" | "env-set" | "regex" => {
             let path = op_str_field(req, &["file", "path"])
                 .ok_or_else(|| "missing file".to_string())?;
             let mut st = load_state(&path)?;
@@ -3316,7 +4132,8 @@ fn execute_op(req: &Value, cache: Option<&Arc<Mutex<ReadCache>>>) -> Res<String>
                 || req.get("i").map(python_truthy).unwrap_or(false);
             let max = op_i64_field(req, "max").unwrap_or(200).max(0) as usize;
             let full = op_bool(req, "full", false);
-            let (out, count, _, truncated) = core_grep(&pattern, &files, icase, max, full)?;
+            let glob_pat = op_str_field(req, &["glob"]);
+            let (out, count, _, truncated) = core_grep(&pattern, &files, icase, max, full, glob_pat.as_deref())?;
             if truncated {
                 Ok(format!("{out}\n# capped at {max} matches (max=0 for all)"))
             } else if count > 0 {
@@ -3530,7 +4347,9 @@ commands:\n\
   rename FROM TO [--hash=PREFIX]\n\
   batch --ops FILE-or-dash [--no-diff] [--full]\n\
   read FILE [--head=N | --tail=N | --lines=A-B] [--full]\n\
-  grep PATTERN FILE... [-i] [--max=N] [--full]\n\
+  grep PATTERN FILE... [-i] [--max=N] [--glob=PATTERN] [--full]\n\
+  glob PATTERN... [--root=DIR]\n\
+  regex FILE PATTERN REPL [--count=SPEC] [--hash=PREFIX] [--dry-run] [--no-backup] [--no-fsync]\n\
   hash FILE...\n\
   check FILE...\n\
   serve\n\
@@ -3610,6 +4429,72 @@ fn cmd_replace(args: &[String]) -> i32 {
     }
     if parsed.has("dry-run") {
         println!("{file}: dry-run OK, {found} replacement(s) would apply");
+        return 0;
+    }
+    match write_atomic(&file, &result, !parsed.has("no-backup"), !parsed.has("no-fsync"), Some(&raw), enc) {
+        Ok(()) => {
+            println!("{file}: {found} replacement(s) applied");
+            0
+        }
+        Err(e) => cli_fail(&e),
+    }
+}
+
+fn cmd_glob(args: &[String]) -> i32 {
+    let parsed = match parse_cli(args, &["root"], &[]) {
+        Ok(p) => p,
+        Err(e) => return cli_fail(&e),
+    };
+    let root = parsed.get("root").unwrap_or(".");
+    let results = core_glob(&parsed.pos, root);
+    if results.is_empty() {
+        return 1;
+    }
+    println!("{}", results.join("\n"));
+    0
+}
+
+fn cmd_regex(args: &[String]) -> i32 {
+    let parsed = match parse_cli(
+        args,
+        &["count", "hash", "expect-hash"],
+        &["dry-run", "no-backup", "no-fsync"],
+    ) {
+        Ok(p) => p,
+        Err(e) => return cli_fail(&e),
+    };
+    if parsed.pos.len() < 3 {
+        return cli_fail("regex needs FILE PATTERN REPL");
+    }
+    let file = parsed.pos[0].clone();
+    let pattern = parsed.pos[1].clone();
+    let repl = parsed.pos[2].clone();
+    let (text, raw, enc) = match read_text(&file) {
+        Ok(v) => v,
+        Err(e) => return cli_fail(&e),
+    };
+    if let Err(code) = hash_guard_cli(&file, &raw, Some(&text), enc, &parsed) {
+        return code;
+    }
+    let nl = dominant_nl(&text);
+    let spec_str = parsed.get("count").unwrap_or("1").to_string();
+    let spec = match parse_count(&spec_str) {
+        Ok(s) => s,
+        Err(e) => return cli_fail(&format!("{file}: count guard failed ({e}); file untouched")),
+    };
+    let (result, found) = match apply_regex(&text, &pattern, &repl, &spec, &spec_str, nl) {
+        Ok(v) => v,
+        Err(e) => return cli_fail(&format!("{file}: {e}; file untouched")),
+    };
+    if let Err(e) = check_json(&file, &result) {
+        return cli_fail(&format!("JSON parse error, file untouched: {e}"));
+    }
+    if let Err(e) = encode_text(&result, enc) {
+        return cli_fail(&format!("{file}: {e}; file untouched"));
+    }
+    if parsed.has("dry-run") {
+        print!("{}", unified_diff(&file, &text, &result, false));
+        let _ = std::io::stdout().flush();
         return 0;
     }
     match write_atomic(&file, &result, !parsed.has("no-backup"), !parsed.has("no-fsync"), Some(&raw), enc) {
@@ -3704,7 +4589,7 @@ fn cmd_read(args: &[String]) -> i32 {
 }
 
 fn cmd_grep(args: &[String]) -> i32 {
-    let parsed = match parse_cli(args, &["max"], &["ignore-case", "full"]) {
+    let parsed = match parse_cli(args, &["max", "glob"], &["ignore-case", "full"]) {
         Ok(p) => p,
         Err(e) => return cli_fail(&e),
     };
@@ -3717,7 +4602,7 @@ fn cmd_grep(args: &[String]) -> i32 {
         Ok(v) => v.unwrap_or(200).max(0) as usize,
         Err(c) => return c,
     };
-    match core_grep(&pattern, &files, parsed.has("ignore-case"), max, parsed.has("full")) {
+    match core_grep(&pattern, &files, parsed.has("ignore-case"), max, parsed.has("full"), parsed.get("glob")) {
         Ok((out, count, skipped, truncated)) => {
             if !out.is_empty() {
                 println!("{out}");
@@ -4118,6 +5003,8 @@ fn main() {
         "batch" => cmd_batch(&rest),
         "read" => cmd_read(&rest),
         "grep" => cmd_grep(&rest),
+        "glob" => cmd_glob(&rest),
+        "regex" => cmd_regex(&rest),
         "hash" => cmd_hash(&rest),
         "check" => cmd_check(&rest),
         "serve" => cmd_serve(),

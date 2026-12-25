@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1771,6 +1772,209 @@ func applyReplace(text, old, new, kind string, n int64, nl string) (string, int,
 	return strings.ReplaceAll(text, oldN, newN), found, nil
 }
 
+// ---- Core regex (v6) ----
+
+type replToken struct {
+	kind  string // "lit", "group", "name"
+	lit   string
+	group int
+	name  string
+}
+
+// regexUnsupportedConstruct names the first RE2-unsupported construct in
+// pattern (outside character classes), or "" when none is found.
+func regexUnsupportedConstruct(pattern string) string {
+	inClass := false
+	for i := 0; i < len(pattern); i++ {
+		c := pattern[i]
+		if c == '\\' && i+1 < len(pattern) {
+			n := pattern[i+1]
+			if !inClass && n >= '1' && n <= '9' {
+				return fmt.Sprintf("backreference \\%c", n)
+			}
+			if !inClass && n == 'k' {
+				return "backreference \\k"
+			}
+			i++
+			continue
+		}
+		if c == '[' {
+			inClass = true
+		} else if c == ']' {
+			inClass = false
+		}
+	}
+	for _, tok := range []string{"(?<=", "(?<!", "(?=", "(?!", "(?>", "(?P="} {
+		if strings.Contains(pattern, tok) {
+			if tok == "(?P=" {
+				return "backreference (?P=name)"
+			}
+			return tok
+		}
+	}
+	return ""
+}
+
+// compileRegexRE compiles pattern for RE2, refusing unsupported constructs
+// with an "unsupported regex construct: NAME" error.
+func compileRegexRE(pattern string) (*regexp.Regexp, *xerr) {
+	if name := regexUnsupportedConstruct(pattern); name != "" {
+		return nil, opErr("unsupported regex construct: " + name)
+	}
+	rx, err := regexp.Compile(pattern)
+	if err != nil {
+		msg := strings.TrimPrefix(err.Error(), "error parsing regexp: ")
+		return nil, opErr("unsupported regex construct: " + msg)
+	}
+	return rx, nil
+}
+
+// parseReplTokens validates a replacement string against rx and splits it
+// into literal/group tokens. Supported: \\, \1..\9, \g<name>, \g<N>.
+func parseReplTokens(repl string, rx *regexp.Regexp) ([]replToken, *xerr) {
+	var tokens []replToken
+	var lit strings.Builder
+	flush := func() {
+		if lit.Len() > 0 {
+			tokens = append(tokens, replToken{kind: "lit", lit: lit.String()})
+			lit.Reset()
+		}
+	}
+	names := rx.SubexpNames()
+	ngroups := rx.NumSubexp()
+	i := 0
+	for i < len(repl) {
+		c := repl[i]
+		if c != '\\' {
+			lit.WriteByte(c)
+			i++
+			continue
+		}
+		if i+1 >= len(repl) {
+			return nil, opErr("unsupported regex construct: trailing backslash")
+		}
+		nxt := repl[i+1]
+		switch {
+		case nxt == '\\':
+			lit.WriteByte('\\')
+			i += 2
+		case nxt >= '1' && nxt <= '9':
+			g := int(nxt - '0')
+			if g > ngroups {
+				return nil, opErr(fmt.Sprintf("unsupported regex construct: \\%d", g))
+			}
+			flush()
+			tokens = append(tokens, replToken{kind: "group", group: g})
+			i += 2
+		case nxt == 'g':
+			if i+2 >= len(repl) || repl[i+2] != '<' {
+				return nil, opErr("unsupported regex construct: \\g")
+			}
+			j := strings.IndexByte(repl[i+3:], '>')
+			if j < 0 {
+				return nil, opErr("unsupported regex construct: \\g<")
+			}
+			name := repl[i+3 : i+3+j]
+			isDigits := len(name) > 0
+			for k := 0; k < len(name); k++ {
+				if name[k] < '0' || name[k] > '9' {
+					isDigits = false
+					break
+				}
+			}
+			if isDigits {
+				g, _ := strconv.Atoi(name)
+				if g > ngroups {
+					return nil, opErr(fmt.Sprintf("unsupported regex construct: \\g<%s>", name))
+				}
+				flush()
+				tokens = append(tokens, replToken{kind: "group", group: g})
+			} else {
+				found := false
+				for _, nm := range names {
+					if nm == name && name != "" {
+						found = true
+						break
+					}
+				}
+				if !found {
+					return nil, opErr(fmt.Sprintf("unsupported regex construct: \\g<%s>", name))
+				}
+				flush()
+				tokens = append(tokens, replToken{kind: "name", name: name})
+			}
+			i = i + 3 + j + 1
+		default:
+			return nil, opErr(fmt.Sprintf("unsupported regex construct: \\%c", nxt))
+		}
+	}
+	flush()
+	return tokens, nil
+}
+
+// applyRegex mirrors the Python apply_regex: count guard over matches,
+// REPL group refs expanded from each match.
+func applyRegex(text, pattern, repl, kind string, n int64, nl string) (string, int, *xerr) {
+	if pattern == "" {
+		return "", 0, opErr("regex: pattern must not be empty")
+	}
+	pat := toNL(pattern, nl)
+	replT := toNL(repl, nl)
+	rx, cerr := compileRegexRE(pat)
+	if cerr != nil {
+		return "", 0, cerr
+	}
+	tokens, terr := parseReplTokens(replT, rx)
+	if terr != nil {
+		return "", 0, terr
+	}
+	matches := rx.FindAllStringSubmatchIndex(text, -1)
+	found := len(matches)
+	if !countOk(found, kind, n) {
+		want := ""
+		switch kind {
+		case "any":
+			want = "any"
+		case "min":
+			want = fmt.Sprintf(">=%d", n)
+		default:
+			want = strconv.FormatInt(n, 10)
+		}
+		return "", found, opErr(fmt.Sprintf("count guard failed (expected %s, found %d)", want, found))
+	}
+	nameIdx := map[string]int{}
+	for gi, nm := range rx.SubexpNames() {
+		if nm != "" {
+			if _, ok := nameIdx[nm]; !ok {
+				nameIdx[nm] = gi
+			}
+		}
+	}
+	var sb strings.Builder
+	last := 0
+	for _, m := range matches {
+		sb.WriteString(text[last:m[0]])
+		for _, tok := range tokens {
+			switch tok.kind {
+			case "lit":
+				sb.WriteString(tok.lit)
+			case "group":
+				if m[2*tok.group] >= 0 {
+					sb.WriteString(text[m[2*tok.group]:m[2*tok.group+1]])
+				}
+			case "name":
+				gi := nameIdx[tok.name]
+				if m[2*gi] >= 0 {
+					sb.WriteString(text[m[2*gi]:m[2*gi+1]])
+				}
+			}
+		}
+		last = m[1]
+	}
+	sb.WriteString(text[last:])
+	return sb.String(), found, nil
+}
+
 func isAutoInt(s string) bool {
 	if s == "" {
 		return false
@@ -3085,7 +3289,331 @@ func grepCompileError(pattern string, err error) *xerr {
 	return &xerr{Class: "error", Msg: msg}
 }
 
-func coreGrep(pattern string, files []string, ignoreCase bool, maxMatches int64, full bool) (string, int, []string, bool, *xerr) {
+// ---- Glob (v6) ----
+
+// fnmatchSeg matches one path segment (or a whole string for grep --glob)
+// against a fnmatch pattern. Both inputs must already be lowercased.
+// Supports *, ?, and [...] classes with [!...] negation.
+func fnmatchSeg(pattern, name string) bool {
+	p := []rune(pattern)
+	n := []rune(name)
+	type key struct{ i, j int }
+	memo := map[key]bool{}
+	var rec func(i, j int) bool
+	rec = func(i, j int) bool {
+		k := key{i, j}
+		if v, ok := memo[k]; ok {
+			return v
+		}
+		res := false
+		defer func() { memo[k] = res }()
+		if i >= len(p) {
+			res = j >= len(n)
+			return res
+		}
+		c := p[i]
+		switch c {
+		case '*':
+			for t := j; t <= len(n); t++ {
+				if rec(i+1, t) {
+					res = true
+					return res
+				}
+			}
+		case '?':
+			if j < len(n) {
+				res = rec(i+1, j+1)
+			}
+		case '[':
+			// Find closing bracket.
+			j2 := i + 1
+			neg := false
+			if j2 < len(p) && p[j2] == '!' {
+				neg = true
+				j2++
+			}
+			start := j2
+			if start < len(p) && p[start] == ']' {
+				j2++
+			}
+			for j2 < len(p) && p[j2] != ']' {
+				j2++
+			}
+			if j2 >= len(p) || j >= len(n) {
+				// Unterminated class: literal '['.
+				if j < len(n) && n[j] == '[' {
+					res = rec(i+1, j+1)
+				}
+				return res
+			}
+			matched := false
+			ch := n[j]
+			for t := start; t < j2; t++ {
+				if t+2 < j2 && p[t+1] == '-' {
+					if p[t] <= ch && ch <= p[t+2] {
+						matched = true
+					}
+					t += 2
+				} else if p[t] == ch {
+					matched = true
+				}
+			}
+			if matched != neg {
+				res = rec(j2+1, j+1)
+			}
+		default:
+			if j < len(n) && n[j] == c {
+				res = rec(i+1, j+1)
+			}
+		}
+		return res
+	}
+	return rec(0, 0)
+}
+
+// globMatchSegs matches pattern segments against target segments; a "**"
+// segment spans any number of target segments including zero.
+func globMatchSegs(psegs, tsegs []string) bool {
+	type key struct{ i, j int }
+	memo := map[key]bool{}
+	var rec func(i, j int) bool
+	rec = func(i, j int) bool {
+		k := key{i, j}
+		if v, ok := memo[k]; ok {
+			return v
+		}
+		res := false
+		defer func() { memo[k] = res }()
+		switch {
+		case i >= len(psegs):
+			res = j >= len(tsegs)
+		case psegs[i] == "**":
+			for t := j; t <= len(tsegs); t++ {
+				if rec(i+1, t) {
+					res = true
+					break
+				}
+			}
+		case j >= len(tsegs):
+			res = false
+		case !fnmatchSeg(psegs[i], tsegs[j]):
+			res = false
+		default:
+			res = rec(i+1, j+1)
+		}
+		return res
+	}
+	return rec(0, 0)
+}
+
+type walkPair struct{ full, rel string }
+
+// walkFilesRel lists files under base as (full path, base-relative path with
+// forward slashes). .git directories are always skipped.
+func walkFilesRel(base string) []walkPair {
+	if strings.ToLower(filepath.Base(filepath.Clean(base))) == ".git" {
+		return nil
+	}
+	var out []walkPair
+	_ = filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if d != nil && d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			if path != base && strings.ToLower(d.Name()) == ".git" {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		st, serr := os.Stat(path)
+		if serr != nil || st.IsDir() {
+			return nil
+		}
+		rel, rerr := filepath.Rel(base, path)
+		if rerr != nil {
+			return nil
+		}
+		out = append(out, walkPair{full: path, rel: filepath.ToSlash(rel)})
+		return nil
+	})
+	return out
+}
+
+func isASCIILetter(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// coreGlob mirrors the Python core_glob.
+func coreGlob(patterns []string, root string) []string {
+	results := map[string]bool{}
+	for _, raw := range patterns {
+		pat := strings.ReplaceAll(raw, "\\", "/")
+		if pat == "" {
+			continue
+		}
+		isAbs := strings.HasPrefix(pat, "/") || (len(pat) >= 2 && isASCIILetter(pat[0]) && pat[1] == ':')
+		if isAbs {
+			segs := strings.Split(pat, "/")
+			gi := -1
+			for idx, s := range segs {
+				if strings.ContainsAny(s, "*?[") {
+					gi = idx
+					break
+				}
+			}
+			var prefix, suffix []string
+			if gi < 0 {
+				prefix = segs[:len(segs)-1]
+				suffix = segs[len(segs)-1:]
+			} else {
+				prefix = segs[:gi]
+				suffix = segs[gi:]
+			}
+			var suf []string
+			for _, s := range suffix {
+				if s != "" {
+					suf = append(suf, s)
+				}
+			}
+			suffix = suf
+			if len(suffix) == 0 {
+				continue
+			}
+			var nonempty []string
+			for _, s := range prefix {
+				if s != "" {
+					nonempty = append(nonempty, s)
+				}
+			}
+			var base string
+			switch {
+			case strings.HasPrefix(pat, "//"):
+				base = "//" + strings.Join(nonempty, "/")
+			case strings.HasPrefix(pat, "/"):
+				base = "/" + strings.Join(nonempty, "/")
+			default:
+				base = strings.Join(nonempty, "/")
+				if strings.HasSuffix(base, ":") {
+					base += "/"
+				}
+			}
+			if base == "" {
+				base = "/"
+			}
+			// Drive-letter bases like "S:/dir" need a trailing form WalkDir
+			// accepts; filepath handles the slash form natively.
+			slow := make([]string, len(suffix))
+			for i, s := range suffix {
+				slow[i] = strings.ToLower(s)
+			}
+			for _, wp := range walkFilesRel(base) {
+				parts := strings.Split(wp.rel, "/")
+				tsegs := make([]string, len(parts))
+				for i, s := range parts {
+					tsegs[i] = strings.ToLower(s)
+				}
+				if globMatchSegs(slow, tsegs) {
+					results[filepath.ToSlash(wp.full)] = true
+				}
+			}
+		} else {
+			p := pat
+			for strings.HasPrefix(p, "./") {
+				p = p[2:]
+			}
+			var segs []string
+			for _, s := range strings.Split(p, "/") {
+				if s != "" && s != "." {
+					segs = append(segs, s)
+				}
+			}
+			if len(segs) == 0 {
+				continue
+			}
+			ups := 0
+			for len(segs) > 0 && segs[0] == ".." {
+				ups++
+				segs = segs[1:]
+			}
+			if len(segs) == 0 {
+				continue
+			}
+			base := root
+			if base == "" {
+				base = "."
+			}
+			prefixOut := ""
+			if ups > 0 {
+				parts := []string{base}
+				for i := 0; i < ups; i++ {
+					parts = append(parts, "..")
+				}
+				base = filepath.Clean(filepath.Join(parts...))
+				prefixOut = strings.Repeat("../", ups)
+			}
+			slow := make([]string, len(segs))
+			for i, s := range segs {
+				slow[i] = strings.ToLower(s)
+			}
+			for _, wp := range walkFilesRel(base) {
+				parts := strings.Split(wp.rel, "/")
+				tsegs := make([]string, len(parts))
+				for i, s := range parts {
+					tsegs[i] = strings.ToLower(s)
+				}
+				if globMatchSegs(slow, tsegs) {
+					results[prefixOut+wp.rel] = true
+				}
+			}
+		}
+	}
+	out := make([]string, 0, len(results))
+	for r := range results {
+		out = append(out, r)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// expandGrepPaths recurses into directory paths (files sorted, .git
+// skipped). When globPat is non-empty, walked files are kept only when the
+// file name or walked-root-relative path matches case-insensitively.
+// Explicit file arguments pass through unchanged.
+func expandGrepPaths(paths []string, globPat string) []string {
+	var out []string
+	gLower := ""
+	if globPat != "" {
+		gLower = strings.ToLower(globPat)
+	}
+	for _, pth := range paths {
+		st, err := os.Stat(pth)
+		if err == nil && st.IsDir() {
+			if strings.ToLower(filepath.Base(filepath.Clean(pth))) == ".git" {
+				continue
+			}
+			pairs := walkFilesRel(pth)
+			sort.Slice(pairs, func(a, b int) bool { return pairs[a].rel < pairs[b].rel })
+			for _, wp := range pairs {
+				if gLower != "" {
+					name := filepath.Base(wp.full)
+					if !fnmatchSeg(gLower, strings.ToLower(name)) &&
+						!fnmatchSeg(gLower, strings.ToLower(wp.rel)) {
+						continue
+					}
+				}
+				out = append(out, wp.full)
+			}
+		} else {
+			out = append(out, pth)
+		}
+	}
+	return out
+}
+
+func coreGrep(pattern string, files []string, ignoreCase bool, maxMatches int64, full bool, globPat string) (string, int, []string, bool, *xerr) {
 	pat := pattern
 	if ignoreCase {
 		pat = "(?i)" + pat
@@ -3094,6 +3622,7 @@ func coreGrep(pattern string, files []string, ignoreCase bool, maxMatches int64,
 	if err != nil {
 		return "", 0, nil, false, grepCompileError(pattern, err)
 	}
+	files = expandGrepPaths(files, globPat)
 	var outLines []string
 	var skipped []string
 	capped := false
@@ -3667,6 +4196,61 @@ func coreFileOp(op *JObj) (string, *xerr) {
 			return "", werr
 		}
 		return fmt.Sprintf("%d replacement(s) in %s", found, path), nil
+	case "regex":
+		patV, hasPat := op.Get("pattern")
+		if !hasPat {
+			patV, hasPat = op.Get("old")
+		}
+		if !hasPat {
+			return "", keyErr("pattern")
+		}
+		newV, hasNew := op.Get("new")
+		if !hasNew {
+			newV, hasNew = op.Get("repl")
+		}
+		if !hasNew {
+			newV, hasNew = op.Get("replacement")
+		}
+		if !hasNew {
+			return "", keyErr("new")
+		}
+		patS, e1 := reqString(patV, "pattern")
+		if e1 != nil {
+			return "", e1
+		}
+		newS, e2 := reqString(newV, "new")
+		if e2 != nil {
+			return "", e2
+		}
+		countV, hasCount := op.Get("count")
+		if !hasCount {
+			countV = "1"
+		}
+		sk, sn, cerr := parseCountVal(countV)
+		if cerr != nil {
+			return "", opErr(fmt.Sprintf("%s: count guard failed (%s)", path, cerr.Msg))
+		}
+		newText, found, aerr := applyRegex(text, patS, newS, sk, sn, nl)
+		if aerr != nil {
+			return "", opErr(fmt.Sprintf("%s: %s", path, aerr.Msg))
+		}
+		if jerr := checkJSON(path, newText); jerr != nil {
+			return "", jerr
+		}
+		dryRun := false
+		if dv, has := op.Get("dry_run"); has {
+			dryRun = pyTruthy(dv)
+		}
+		if dv, has := op.Get("dry-run"); has {
+			dryRun = dryRun || pyTruthy(dv)
+		}
+		if dryRun {
+			return unifiedDiff(text, newText, path, false, nl), nil
+		}
+		if werr := writeAtomicEnc(path, newText, backupv, syncv, enc); werr != nil {
+			return "", werr
+		}
+		return fmt.Sprintf("%d replacement(s) in %s", found, path), nil
 	case "json-set":
 		keyV, hasKey := op.Get("key")
 		if !hasKey {
@@ -3814,7 +4398,51 @@ func executeOpCached(opV interface{}, stub *readStubCache) (string, *xerr) {
 			return "", nil
 		}
 		return pyStr(tv), nil
-	case "replace", "json-set", "write", "append", "toml-set", "env-set", "delete", "rename":
+	case "glob":
+		var pats []string
+		if pv, has := obj.Get("patterns"); has {
+			switch t := pv.(type) {
+			case JArr:
+				for _, el := range t {
+					if s, ok := el.(string); ok {
+						pats = append(pats, s)
+					} else {
+						pats = append(pats, pyStr(el))
+					}
+				}
+			case string:
+				pats = []string{t}
+			case nil:
+			default:
+				pats = []string{pyStr(pv)}
+			}
+		} else if pv, has := obj.Get("pattern"); has {
+			switch t := pv.(type) {
+			case JArr:
+				for _, el := range t {
+					if s, ok := el.(string); ok {
+						pats = append(pats, s)
+					} else {
+						pats = append(pats, pyStr(el))
+					}
+				}
+			case string:
+				pats = []string{t}
+			case nil:
+			default:
+				pats = []string{pyStr(pv)}
+			}
+		}
+		root := "."
+		if rv, has := obj.Get("root"); has && rv != nil {
+			if rs, ok := rv.(string); ok && rs != "" {
+				root = rs
+			} else if !ok {
+				root = pyStr(rv)
+			}
+		}
+		return strings.Join(coreGlob(pats, root), "\n"), nil
+	case "replace", "json-set", "write", "append", "toml-set", "env-set", "delete", "rename", "regex":
 		return coreFileOp(obj)
 	case "read":
 		file, ferr := reqFileField(obj)
@@ -3887,7 +4515,15 @@ func executeOpCached(opV interface{}, stub *readStubCache) (string, *xerr) {
 		if fv, has := obj.Get("full"); has {
 			full = pyTruthy(fv)
 		}
-		out, _, _, capped, gerr := coreGrep(pat, files, ic, maxI, full)
+		globPat := ""
+		if gv, has := obj.Get("glob"); has && gv != nil {
+			if gs, ok := gv.(string); ok {
+				globPat = gs
+			} else {
+				globPat = pyStr(gv)
+			}
+		}
+		out, _, _, capped, gerr := coreGrep(pat, files, ic, maxI, full, globPat)
 		if gerr != nil {
 			return "", gerr
 		}
@@ -4381,7 +5017,7 @@ func runBatch(payload interface{}, cliDryRun, cliNoBackup, cliNoFsync, cliDiff, 
 			return fail(fmt.Sprintf("op%d: unknown op %s; file untouched", i, pyReprVal(rv)))
 		}
 		kind := kindStr
-		if kind != "replace" && kind != "json-set" && kind != "write" && kind != "append" && kind != "toml-set" && kind != "env-set" && kind != "delete" && kind != "rename" {
+		if kind != "replace" && kind != "regex" && kind != "json-set" && kind != "write" && kind != "append" && kind != "toml-set" && kind != "env-set" && kind != "delete" && kind != "rename" {
 			return fail(fmt.Sprintf("op%d: unknown op %s; file untouched", i, pyReprStr(kind)))
 		}
 		pathStr := ""
@@ -4462,6 +5098,51 @@ func runBatch(payload interface{}, cliDryRun, cliNoBackup, cliNoFsync, cliDiff, 
 				return batchFail(i, kind, cerr.Msg)
 			}
 			res, _, aerr := applyReplace(f.cur, oldS, newS, sk, sn, f.style)
+			if aerr != nil {
+				return batchFail(i, kind, aerr.Msg)
+			}
+			f.cur = res
+		case "regex":
+			if gerr := guard(); gerr != nil {
+				return batchFail(i, kind, gerr.Msg)
+			}
+			if !f.effectiveExists() {
+				return batchFail(i, kind, fileNotFoundErr(pathStr).Msg)
+			}
+			patV, hasPat := obj.Get("pattern")
+			if !hasPat {
+				patV, hasPat = obj.Get("old")
+			}
+			if !hasPat {
+				return batchFail(i, kind, keyErr("pattern").Msg)
+			}
+			newV, hasNew := obj.Get("new")
+			if !hasNew {
+				newV, hasNew = obj.Get("repl")
+			}
+			if !hasNew {
+				newV, hasNew = obj.Get("replacement")
+			}
+			if !hasNew {
+				return batchFail(i, kind, keyErr("new").Msg)
+			}
+			patS, ok1 := patV.(string)
+			if !ok1 {
+				return batchFail(i, kind, typeErr("pattern must be a string").Msg)
+			}
+			newS, ok2 := newV.(string)
+			if !ok2 {
+				return batchFail(i, kind, typeErr("new must be a string").Msg)
+			}
+			countV, hasCount := obj.Get("count")
+			if !hasCount {
+				countV = "1"
+			}
+			sk, sn, cerr := parseCountVal(countV)
+			if cerr != nil {
+				return batchFail(i, kind, cerr.Msg)
+			}
+			res, _, aerr := applyRegex(f.cur, patS, newS, sk, sn, f.style)
 			if aerr != nil {
 				return batchFail(i, kind, aerr.Msg)
 			}
@@ -4763,14 +5444,14 @@ func cliMainCatch(e *xerr) int {
 
 func usageErr(msg string) int { return fail(msg) }
 
-const usageText = `usage: edit.py [-h] {strip-bom,write,append,replace,json-set,batch,check,read,grep,hash,exec,serve,toml-set,env-set,delete,rename} ...
+const usageText = `usage: edit.py [-h] {strip-bom,write,append,replace,json-set,batch,check,read,grep,hash,exec,serve,toml-set,env-set,delete,rename,glob,regex} ...
 
 BOM-proof atomic editor + read/write/exec wrapper (v3).
 
 commands:
   strip-bom  write  append  replace  json-set (set)  batch
   check      read   grep    hash     exec             serve
-  toml-set   env-set delete rename
+  toml-set   env-set delete rename    glob           regex
 `
 
 type flagSpec struct {
@@ -5122,6 +5803,71 @@ func opReplaceCLI(file string, p *parsedArgs, posOld string, hasPosOld bool, pos
 	return 0
 }
 
+func opRegexCLI(file string, p *parsedArgs) int {
+	text, raw, enc, rerr := readTextEnc(file)
+	if rerr != nil {
+		return cliMainCatch(rerr)
+	}
+	if msg, bad := cliGuard(file, candHexes(raw, text, enc), p.expectHash()); bad {
+		return fail(msg)
+	}
+	patS, havePat := "", false
+	if fv, has := p.v("pattern_att"); has {
+		patS, havePat = fv, true
+	} else if len(p.pos) >= 2 {
+		patS, havePat = p.pos[1], true
+	}
+	newS, haveNew := "", false
+	if nv, has := p.v("new"); has {
+		newS, haveNew = nv, true
+	} else if len(p.pos) >= 3 {
+		newS, haveNew = p.pos[2], true
+	}
+	if !havePat || !haveNew {
+		return fail("regex needs PATTERN REPL")
+	}
+	countStr := "1"
+	if cs, has := p.v("count"); has {
+		countStr = cs
+	}
+	sk, sn, cerr := parseCountStr(countStr)
+	if cerr != nil {
+		return fail(fmt.Sprintf("%s: count guard failed (%s); file untouched", file, cerr.Msg))
+	}
+	nl := dominantNL(text)
+	result, found, aerr := applyRegex(text, patS, newS, sk, sn, nl)
+	if aerr != nil {
+		return fail(aerr.Msg + "; file untouched")
+	}
+	if jerr := checkJSON(file, result); jerr != nil {
+		return cliMainCatch(jerr)
+	}
+	if p.b("dry_run") {
+		io.WriteString(os.Stdout, unifiedDiff(text, result, file, false, nl))
+		return 0
+	}
+	if werr := writeAtomicEnc(file, result, !p.b("no_backup"), !p.b("no_fsync"), enc); werr != nil {
+		return cliMainCatch(werr)
+	}
+	fmt.Printf("%s: %d replacement(s) applied\n", file, found)
+	return 0
+}
+
+func opGlobCLI(p *parsedArgs) int {
+	root := "."
+	if rv, has := p.v("root"); has && rv != "" {
+		root = rv
+	}
+	results := coreGlob(p.pos, root)
+	if len(results) == 0 {
+		return 1
+	}
+	for _, r := range results {
+		fmt.Println(r)
+	}
+	return 0
+}
+
 func opSetCLI(file, key, value, typeName string, p *parsedArgs) int {
 	text, raw, enc, rerr := readTextEnc(file)
 	if rerr != nil {
@@ -5332,7 +6078,8 @@ func opGrepCLI(pattern string, files []string, p *parsedArgs) int {
 		}
 		maxI = n
 	}
-	out, count, skipped, capped, gerr := coreGrep(pattern, files, p.b("ignore_case"), maxI, p.b("full"))
+	globPat, _ := p.v("glob")
+	out, count, skipped, capped, gerr := coreGrep(pattern, files, p.b("ignore_case"), maxI, p.b("full"), globPat)
 	if gerr != nil {
 		return fail(gerr.Msg)
 	}
@@ -5461,7 +6208,7 @@ func opExecCLI(p *parsedArgs) int {
 			}
 			kv, _ := obj.Get("op")
 			ks, _ := kv.(string)
-			isWrite := ks == "replace" || ks == "json-set" || ks == "write" || ks == "append" || ks == "toml-set" || ks == "env-set" || ks == "delete" || ks == "rename"
+			isWrite := ks == "replace" || ks == "regex" || ks == "json-set" || ks == "write" || ks == "append" || ks == "toml-set" || ks == "env-set" || ks == "delete" || ks == "rename"
 			if !isWrite {
 				continue
 			}
@@ -5700,8 +6447,23 @@ func run(argv []string) int {
 		specs = []flagSpec{
 			{Long: "ignore-case", Dest: "ignore_case", Short: 'i'},
 			{Long: "max", Dest: "max", TakesValue: true},
+			{Long: "glob", Dest: "glob", TakesValue: true},
 			{Long: "full", Dest: "full"},
 		}
+	case "glob":
+		specs = []flagSpec{
+			{Long: "root", Dest: "root", TakesValue: true},
+		}
+	case "regex":
+		specs = withHash(
+			flagSpec{Long: "pattern", Dest: "pattern_att", TakesValue: true},
+			flagSpec{Long: "repl", Dest: "new", TakesValue: true},
+			flagSpec{Long: "new", Dest: "new", TakesValue: true},
+			flagSpec{Long: "count", Dest: "count", TakesValue: true},
+			flagSpec{Long: "dry-run", Dest: "dry_run"},
+			flagSpec{Long: "no-backup", Dest: "no_backup"},
+			flagSpec{Long: "no-fsync", Dest: "no_fsync"},
+		)
 	case "exec":
 		specs = []flagSpec{
 			{Long: "ops", Dest: "ops", TakesValue: true},
@@ -5710,7 +6472,7 @@ func run(argv []string) int {
 			{Long: "continue-on-error", Dest: "continue_on_error"},
 		}
 	default:
-		return usageErr(fmt.Sprintf("argument op: invalid choice: '%s' (choose from 'strip-bom', 'write', 'append', 'replace', 'json-set', 'batch', 'check', 'read', 'grep', 'hash', 'exec', 'serve', 'toml-set', 'env-set', 'delete', 'rename')", cmd))
+		return usageErr(fmt.Sprintf("argument op: invalid choice: '%s' (choose from 'strip-bom', 'write', 'append', 'replace', 'json-set', 'batch', 'check', 'read', 'grep', 'hash', 'exec', 'serve', 'toml-set', 'env-set', 'delete', 'rename', 'glob', 'regex')", cmd))
 	}
 	p := parseArgs(rest, specs)
 	if p.help {
@@ -5831,6 +6593,19 @@ func run(argv []string) int {
 			return usageErr("the following arguments are required: pattern, files")
 		}
 		return opGrepCLI(p.pos[0], p.pos[1:], p)
+	case "glob":
+		if len(p.pos) < 1 {
+			return usageErr("the following arguments are required: patterns")
+		}
+		return opGlobCLI(p)
+	case "regex":
+		if len(p.pos) < 1 {
+			return usageErr("the following arguments are required: file")
+		}
+		if em := extrasErr(p, 3); em != "" {
+			return usageErr(em)
+		}
+		return opRegexCLI(p.pos[0], p)
 	case "hash":
 		if len(p.pos) < 1 {
 			return usageErr("the following arguments are required: files")
