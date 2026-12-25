@@ -86,7 +86,18 @@ All four engines implement the v6 expansion in [SPEC.md](SPEC.md):
 - `grep PATTERN PATH... [--glob=PATTERN]` recurses into directory arguments; `--glob` keeps only walked files whose name or walked-root-relative path matches.
 - `serve` gains `glob` and `regex` ops, serve `grep` gains a `glob` field, and batch gains a mutating `regex` op.
 
-Benchmarks for the v6 operations via strobe are pending; no timing claims are made for them yet.
+Strobe paired A/B benchmarks for the v6 operations (2026-12-25, `cpu.work`, margin vs baseline; negative margin = the wrapper does less work). Each cell: strobe verdict, margin, and factor derived from that margin.
+
+| Category | Python | Go | Rust | Blood |
+| --- | --- | --- | --- | --- |
+| read | better −9.4% · 1.10× faster | better −29.48% · 1.42× faster | better −48.5% · 1.94× faster | better −23.9% · 1.31× faster |
+| write | better −5.65% · 1.06× faster | refused (Background) @20 pairs | refused (RunIncomplete) | refused (Background) @20 pairs |
+| edit | better −6.33% · 1.07× faster | better −38.36% · 1.62× faster | refused (Background) @20 pairs | better −36.3% · 1.57× faster |
+| regex-grep | better −2.87% · 1.03× faster | better −52.2% · 2.09× faster | refused (Background) @20 pairs | better −37.0% · 1.59× faster |
+| regex-replace | worse +30.41% · 1.30× more work | better −14.58% · 1.17× faster | better −0.9% · 1.01× faster @20 pairs | better −9.2% · 1.10× faster |
+| glob | worse +17.09% · 1.17× more work | better −32.67% · 1.49× faster | better −14.0% · 1.16× faster | better −36.3% · 1.57× faster |
+
+Evidence: [python.json](results/strobe-exp6/python.json), [go.json](results/strobe-exp6/go.json), [rust.json](results/strobe-exp6/rust.json), [blood.json](results/strobe-exp6/blood.json). Read/write/edit/regex-grep baselines are the pre-optimization Python build; regex-replace and glob baselines are the naive stdlib shims in `results/strobe-exp6/`. Refused categories carry no verdict, margin, or CI — strobe withdrew them after the allowed retry, so no winner is claimed there. Batch caveat: Rust's batch parser rejected the `--no-backup --no-fsync` pair, so the shared driver dropped `--no-fsync` on both sides for Rust (and Blood inherited the drop); Python/Go batch categories were measured with fsync off, Rust/Blood with fsync on, so cross-wrapper batch margins are not strictly comparable. Rust write is refused deterministically because Rust batch always writes `.pre-edit.bak` files and fails the driver's file-count assert. See [SPEC.md](SPEC.md#strobe-benchmarks-v6-ops).
 
 ## Layout
 

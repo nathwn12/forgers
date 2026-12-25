@@ -1,0 +1,120 @@
+{
+  "wrapper": "go",
+  "tool": "strobe 0.44.1 (win32-x64), run --base/--head paired A/B, primary cpu.work",
+  "pairs_mode": "auto",
+  "categories": {
+    "read": {
+      "verdict": "better",
+      "verdict_text": "less (warned)",
+      "margin": -29.48,
+      "ci": [
+        -29.63,
+        -29.32
+      ],
+      "pairs_kept": 8,
+      "exit_code": 0,
+      "metric": "cpu.work",
+      "confidence": 0.984375,
+      "decided": true,
+      "star_line": "★ cpu.work       152,786 µs  107,508 µs  −29.48%  −29.63% … −29.32%  less (warned)",
+      "raw_head": "strobe run · run · command   base pythonw results/strobe-exp6/bench_driver.py read -- python results/edit.py.before-pyopt   head pythonw results/strobe-exp6/bench_driver.py read -- go/editgo.exe\nenv    Windows 11 26300 (26H2) · AMD Ryzen 7 5800X 8-Core Processor · 16 logical CPUs\nplan   CPUs 0-11 · 2 of 8 cores kept apart · strobe and the runner on CPUs 12-15 · others kept off CPUs 0-11 · power plan High performance · no window, speed not checked\nblocks 8 pairs (16 fresh launches) · warmup until"
+    },
+    "write": {
+      "verdict": "refused",
+      "verdict_text": "refused (Background): other work ran on the target's CPUs during head's blocks more than the other side's: a quarter core or more apart in 20 of 20 pairs (signed-rank p 0.000)",
+      "margin": null,
+      "ci": null,
+      "pairs_kept": 0,
+      "pairs_attempted": 20,
+      "pairs_mode": "20 (one retry after --pairs auto refusal)",
+      "exit_code": 4,
+      "metric": "cpu.work",
+      "confidence": null,
+      "decided": false,
+      "refusal_validator": "Background",
+      "refusal_summary": "other work ran on the target's CPUs during head's blocks more than the other side's: a quarter core or more apart in 20 of 20 pairs (signed-rank p 0.000)",
+      "star_line": "★ cpu.work             —        —        —  —                  refused (Background): other work ran on the target's CPUs during head's blocks more than the other side's: a quarter core or more apart in 20 of 20 pairs (signed-rank p 0.000)",
+      "raw_head": "strobe run · run · command   base pythonw results/strobe-exp6/bench_driver.py write -- python results/edit.py.before-pyopt   head pythonw results/strobe-exp6/bench_driver.py write -- go/editgo.exe\nenv    Windows 11 26300 (26H2) · AMD Ryzen 7 5800X 8-Core Processor · 16 logical CPUs\nplan   CPUs 0-11 · 2 of 8 cores kept apart · strobe and the runner on CPUs 12-15 · others kept off CPUs 0-11 · power plan High performance · no window, speed not checked\nblocks 20 pairs (40 fresh launches) · warmup un"
+    },
+    "edit": {
+      "verdict": "better",
+      "verdict_text": "less (warned)",
+      "margin": -38.36,
+      "ci": [
+        -38.78,
+        -37.01
+      ],
+      "pairs_kept": 8,
+      "exit_code": 0,
+      "metric": "cpu.work",
+      "confidence": 0.984375,
+      "decided": true,
+      "star_line": "★ cpu.work       210,822 µs  130,042 µs  −38.4%  −38.8% … −37.0%  less (warned)",
+      "raw_head": "strobe run · run · command   base pythonw results/strobe-exp6/bench_driver.py edit -- python results/edit.py.before-pyopt   head pythonw results/strobe-exp6/bench_driver.py edit -- go/editgo.exe\nenv    Windows 11 26300 (26H2) · AMD Ryzen 7 5800X 8-Core Processor · 16 logical CPUs\nplan   CPUs 0-11 · 2 of 8 cores kept apart · strobe and the runner on CPUs 12-15 · others kept off CPUs 0-11 · power plan High performance · no window, speed not checked\nblocks 8 pairs (16 fresh launches) · warmup until"
+    },
+    "regex_grep": {
+      "verdict": "better",
+      "verdict_text": "less (warned)",
+      "margin": -52.2,
+      "ci": [
+        -52.81,
+        -51.67
+      ],
+      "pairs_kept": 8,
+      "exit_code": 0,
+      "metric": "cpu.work",
+      "confidence": 0.984375,
+      "decided": true,
+      "star_line": "★ cpu.work       276,224 µs  132,102 µs   −52.2%  −52.8% … −51.7%    less (warned)",
+      "raw_head": "strobe run · run · command   base pythonw results/strobe-exp6/bench_driver.py regex_grep -- python results/edit.py.before-pyopt   head pythonw results/strobe-exp6/bench_driver.py regex_grep -- go/editgo.exe\nenv    Windows 11 26300 (26H2) · AMD Ryzen 7 5800X 8-Core Processor · 16 logical CPUs\nplan   CPUs 0-11 · 2 of 8 cores kept apart · strobe and the runner on CPUs 12-15 · others kept off CPUs 0-11 · power plan High performance · no window, speed not checked\nblocks 8 pairs (16 fresh launches) · "
+    },
+    "regex_replace": {
+      "verdict": "better",
+      "verdict_text": "less (warned)",
+      "margin": -14.58,
+      "ci": [
+        -15.33,
+        -12.36
+      ],
+      "pairs_kept": 8,
+      "exit_code": 0,
+      "metric": "cpu.work",
+      "confidence": 0.984375,
+      "decided": true,
+      "star_line": "★ cpu.work       154,701 µs  131,670 µs   −14.6%  −15.3% … −12.4%    less (warned)",
+      "raw_head": "strobe run · run · command   base pythonw results/strobe-exp6/bench_driver.py regex_replace -- python results/strobe-exp6/baseline_regex.py   head pythonw results/strobe-exp6/bench_driver.py regex_replace -- go/editgo.exe\nenv    Windows 11 26300 (26H2) · AMD Ryzen 7 5800X 8-Core Processor · 16 logical CPUs\nplan   CPUs 0-11 · 2 of 8 cores kept apart · strobe and the runner on CPUs 12-15 · others kept off CPUs 0-11 · power plan High performance · no window, speed not checked\nblocks 8 pairs (16 fre"
+    },
+    "glob": {
+      "verdict": "better",
+      "verdict_text": "less (warned)",
+      "margin": -32.67,
+      "ci": [
+        -33.16,
+        -32.3
+      ],
+      "pairs_kept": 8,
+      "exit_code": 0,
+      "metric": "cpu.work",
+      "confidence": 0.984375,
+      "decided": true,
+      "star_line": "★ cpu.work       113,771 µs  76,639 µs  −32.7%  −33.2% … −32.3%  less (warned)",
+      "raw_head": "strobe run · run · command   base pythonw results/strobe-exp6/bench_driver.py glob -- python results/strobe-exp6/baseline_glob.py   head pythonw results/strobe-exp6/bench_driver.py glob -- go/editgo.exe\nenv    Windows 11 26300 (26H2) · AMD Ryzen 7 5800X 8-Core Processor · 16 logical CPUs\nplan   CPUs 0-11 · 2 of 8 cores kept apart · strobe and the runner on CPUs 12-15 · others kept off CPUs 0-11 · power plan High performance · no window, speed not checked\nblocks 8 pairs (16 fresh launches) · warm"
+    }
+  },
+  "baseline_defs": {
+    "read": "results/edit.py.before-pyopt (slow old python), identical driver flags",
+    "write": "results/edit.py.before-pyopt (slow old python), identical driver flags",
+    "edit": "results/edit.py.before-pyopt (slow old python), identical driver flags",
+    "regex_grep": "results/edit.py.before-pyopt (slow old python), identical driver flags",
+    "regex_replace": "naive-baseline equivalent: results/strobe-exp6/baseline_regex.py (stdlib re.subn batch, plain in-place writes; old baseline has no regex op)",
+    "glob": "naive-baseline equivalent: results/strobe-exp6/baseline_glob.py (stdlib os.walk + fnmatch; old baseline has no glob op)"
+  },
+  "notes": [
+    "Head = go/editgo.exe (repo-relative); both sides run through results/strobe-exp6/bench_driver.py (identical reset/payload/assert overhead, harness reused unchanged from the python wrapper run). Runner syntax: strobe run --base \"<cmd>\" --head \"<cmd>\" --pairs auto --json, cwd = repo root.",
+    "Fixture generated deterministically by bench_driver.py --gen-fixture outside the repo: big.txt 200000 lines, pristine50/work50 50 files, tree 600 files (200 .txt with 2 needle hits each). Mutating categories reset work50 from pristine50 every rep.",
+    "Identical flags both sides: batch --no-backup --no-fsync (old baseline lacks --no-diff/--full, dropped on both sides); grep --max=100000 (old baseline treats --max=0 as a zero cap, optimized build treats 0 as unlimited); read --head=100.",
+    "Margin and ci are percents of cpu.work (negative = head does less work). verdict_text is strobe's verbatim verdict; star_line is the verbatim primary verdict line.",
+    "Host quirk: strobe A/B mode refuses console-attached trees on this machine (RunIncomplete, conhost.exe still running at exit; reproduced with cmd /c echo hi). All recorded runs therefore launch the driver via pythonw and spawn the wrapper CREATE_NO_WINDOW; semantic work and flags unchanged.",
+    "write REFUSED (Background) at --pairs auto (8 of 8 pairs, exit 4) and again on the single allowed retry at --pairs 20 (20 of 20 pairs, signed-rank p 0.000, exit 4): strobe withdrew the verdict because other work ran on the target CPUs during head blocks more than base blocks. Recorded as refused with margin/ci null; no winner fabricated. The other five categories decided at 8 kept pairs with no retry."
+  ]
+}

@@ -1,0 +1,123 @@
+{
+  "wrapper": "rust",
+  "tool": "strobe 0.44.1 (win32-x64), run --base/--head paired A/B, primary cpu.work",
+  "pairs_mode": "auto",
+  "categories": {
+    "read": {
+      "verdict": "better",
+      "verdict_text": "less (warned)",
+      "margin": -48.5,
+      "ci": [
+        -49.0,
+        -47.8
+      ],
+      "pairs_kept": 8,
+      "exit_code": 0,
+      "metric": "cpu.work",
+      "confidence": null,
+      "decided": true,
+      "star_line": "★ cpu.work       159,508 µs  82,244 µs   −48.5%  −49.0% … −47.8%    less (warned)",
+      "raw_head": "strobe run · run · command   base pythonw results/strobe-exp6/bench_driver.py read -- python results/edit.py.before-pyopt   head pythonw results/strobe-exp6/bench_driver.py read -- rust/target/x86_64-pc-windows-gnu/release/editrs.exe\nenv    Windows 11 26300 (26H2) · AMD Ryzen 7 5800X 8-Core Processor · 16 logical CPUs\nplan   CPUs 0-11 · 2 of 8 cores kept apart · strobe and the runner on CPUs 12-15 · others kept off CPUs 0-11 · power plan High performance · no window, speed not checked\nblocks 8 p"
+    },
+    "write": {
+      "verdict": "refused",
+      "verdict_text": "refused (RunIncomplete): RunIncomplete: run run: `pythonw results/strobe-exp6/bench_driver.py write -- rust/target/x86_64-pc-windows-gnu/release/editrs.exe` exited with 1: bench_driver FAIL: write file count 100 want 50 · fix: fix the command or invoke its intended shell explicitly",
+      "margin": null,
+      "ci": null,
+      "pairs_kept": 0,
+      "pairs_attempted": 0,
+      "pairs_mode": "20 (one retry after --pairs auto refusal)",
+      "exit_code": 4,
+      "metric": "cpu.work",
+      "confidence": null,
+      "decided": false,
+      "refusal_validator": "RunIncomplete",
+      "refusal_summary": "RunIncomplete: run run: `pythonw results/strobe-exp6/bench_driver.py write -- rust/target/x86_64-pc-windows-gnu/release/editrs.exe` exited with 1: bench_driver FAIL: write file count 100 want 50 · fix: fix the command or invoke its intended shell explicitly",
+      "star_line": "run · command  refused: RunIncomplete: run run: `pythonw results/strobe-exp6/bench_driver.py write -- rust/target/x86_64-pc-windows-gnu/release/editrs.exe` exited with 1: bench_driver FAIL: write file count 100 want 50 · fix: fix the command or invoke its intended shell explicitly",
+      "raw_head": "strobe run · run · command\n  not run: RunIncomplete: run run: `pythonw results/strobe-exp6/bench_driver.py write -- rust/target/x86_64-pc-windows-gnu/release/editrs.exe` exited with 1: bench_driver FAIL: write file count 100 want 50 · fix: fix the command or invoke its intended shell explicitly\n\nwarnings (the experiment's)\n! Rerun                   earlier experiments on these same variants ran another bench file, harness, case, primary, margin, seed or flags (the ledger names them): a verdict r"
+    },
+    "edit": {
+      "verdict": "refused",
+      "verdict_text": "refused (Background): other work ran on the target's CPUs during head's blocks more than the other side's: a quarter core or more apart in 15 of 20 pairs (signed-rank p 0.000)",
+      "margin": null,
+      "ci": null,
+      "pairs_kept": 0,
+      "pairs_attempted": 20,
+      "pairs_mode": "20 (one retry after --pairs auto refusal)",
+      "exit_code": 4,
+      "metric": "cpu.work",
+      "confidence": null,
+      "decided": false,
+      "refusal_validator": "Background",
+      "refusal_summary": "other work ran on the target's CPUs during head's blocks more than the other side's: a quarter core or more apart in 15 of 20 pairs (signed-rank p 0.000)",
+      "star_line": "★ cpu.work             —        —        —  —                  refused (Background): other work ran on the target's CPUs during head's blocks more than the other side's: a quarter core or more apart in 15 of 20 pairs (signed-rank p 0.000)",
+      "raw_head": "strobe run · run · command   base pythonw results/strobe-exp6/bench_driver.py edit -- python results/edit.py.before-pyopt   head pythonw results/strobe-exp6/bench_driver.py edit -- rust/target/x86_64-pc-windows-gnu/release/editrs.exe\nenv    Windows 11 26300 (26H2) · AMD Ryzen 7 5800X 8-Core Processor · 16 logical CPUs\nplan   CPUs 0-11 · 2 of 8 cores kept apart · strobe and the runner on CPUs 12-15 · others kept off CPUs 0-11 · power plan High performance · no window, speed not checked\nblocks 20 "
+    },
+    "regex_grep": {
+      "verdict": "refused",
+      "verdict_text": "refused (Background): other work ran on the target's CPUs during base's blocks more than the other side's: a quarter core or more apart in 10 of 20 pairs (signed-rank p 0.003)",
+      "margin": null,
+      "ci": null,
+      "pairs_kept": 0,
+      "pairs_attempted": 20,
+      "pairs_mode": "20 (one retry after --pairs auto refusal)",
+      "exit_code": 4,
+      "metric": "cpu.work",
+      "confidence": null,
+      "decided": false,
+      "refusal_validator": "Background",
+      "refusal_summary": "other work ran on the target's CPUs during base's blocks more than the other side's: a quarter core or more apart in 10 of 20 pairs (signed-rank p 0.003)",
+      "star_line": "★ cpu.work             —        —        —  —                  refused (Background): other work ran on the target's CPUs during base's blocks more than the other side's: a quarter core or more apart in 10 of 20 pairs (signed-rank p 0.003)",
+      "raw_head": "strobe run · run · command   base pythonw results/strobe-exp6/bench_driver.py regex_grep -- python results/edit.py.before-pyopt   head pythonw results/strobe-exp6/bench_driver.py regex_grep -- rust/target/x86_64-pc-windows-gnu/release/editrs.exe\nenv    Windows 11 26300 (26H2) · AMD Ryzen 7 5800X 8-Core Processor · 16 logical CPUs\nplan   CPUs 0-11 · 2 of 8 cores kept apart · strobe and the runner on CPUs 12-15 · others kept off CPUs 0-11 · power plan High performance · no window, speed not checke"
+    },
+    "regex_replace": {
+      "verdict": "better",
+      "verdict_text": "less (small) (warned)",
+      "margin": -0.9,
+      "ci": [
+        -1.7,
+        -0.3
+      ],
+      "pairs_kept": 20,
+      "exit_code": 0,
+      "metric": "cpu.work",
+      "confidence": null,
+      "decided": true,
+      "star_line": "★ cpu.work       161,366 µs  160,158 µs  −0.9%  −1.7% … −0.3%  less (small) (warned)",
+      "raw_head": "strobe run · run · command   base pythonw results/strobe-exp6/bench_driver.py regex_replace -- python results/strobe-exp6/baseline_regex.py   head pythonw results/strobe-exp6/bench_driver.py regex_replace -- rust/target/x86_64-pc-windows-gnu/release/editrs.exe\nenv    Windows 11 26300 (26H2) · AMD Ryzen 7 5800X 8-Core Processor · 16 logical CPUs\nplan   CPUs 0-11 · 2 of 8 cores kept apart · strobe and the runner on CPUs 12-15 · others kept off CPUs 0-11 · power plan High performance · no window, s"
+    },
+    "glob": {
+      "verdict": "better",
+      "verdict_text": "less (warned)",
+      "margin": -14.0,
+      "ci": [
+        -15.6,
+        -12.7
+      ],
+      "pairs_kept": 8,
+      "exit_code": 0,
+      "metric": "cpu.work",
+      "confidence": null,
+      "decided": true,
+      "star_line": "★ cpu.work       119,068 µs  102,723 µs  −14.0%  −15.6% … −12.7%  less (warned)",
+      "raw_head": "strobe run · run · command   base pythonw results/strobe-exp6/bench_driver.py glob -- python results/strobe-exp6/baseline_glob.py   head pythonw results/strobe-exp6/bench_driver.py glob -- rust/target/x86_64-pc-windows-gnu/release/editrs.exe\nenv    Windows 11 26300 (26H2) · AMD Ryzen 7 5800X 8-Core Processor · 16 logical CPUs\nplan   CPUs 0-11 · 2 of 8 cores kept apart · strobe and the runner on CPUs 12-15 · others kept off CPUs 0-11 · power plan High performance · no window, speed not checked\nbl"
+    }
+  },
+  "baseline_defs": {
+    "read": "results/edit.py.before-pyopt (slow old python), identical driver flags",
+    "write": "results/edit.py.before-pyopt (slow old python), identical driver flags",
+    "edit": "results/edit.py.before-pyopt (slow old python), identical driver flags",
+    "regex_grep": "results/edit.py.before-pyopt (slow old python), identical driver flags",
+    "regex_replace": "naive-baseline equivalent: results/strobe-exp6/baseline_regex.py (stdlib re.subn batch, plain in-place writes; old baseline has no regex op)",
+    "glob": "naive-baseline equivalent: results/strobe-exp6/baseline_glob.py (stdlib os.walk + fnmatch; old baseline has no glob op)"
+  },
+  "notes": [
+    "Head = rust/target/x86_64-pc-windows-gnu/release/editrs.exe (repo-relative); both sides run through results/strobe-exp6/bench_driver.py (identical reset/payload/assert overhead). Runner syntax: strobe run --base \"<cmd>\" --head \"<cmd>\" --pairs auto (retry --pairs 20 where noted), text mode, cwd = repo root. Recorded runs are text-mode reports: verdict/margin/ci/pairs parsed from the verbatim star line; confidence is null because text mode prints no numeric confidence (reports state planned-look intervals, 98.4% at the 8-pair look).",
+    "Fixture generated deterministically by bench_driver.py --gen-fixture outside the repo: big.txt 200000 lines, pristine50/work50 50 files, tree 600 files (200 .txt with 2 needle hits each). Mutating categories reset work50 from pristine50 every rep.",
+    "FLAG DEVIATION (both sides equally): batch flags are --no-backup only; --no-fsync was dropped from the shared driver for this wrapper because rust batch rejects the pair (cmd_batch in rust/src/main.rs parses only ops/mode value flags and dry-run/no-diff/full bool flags; parse_cli lets the first unknown flag fill an arity-literal slot and errors 'unknown flag' on the second, rc=2, verified empirically). Baseline accepts --no-backup alone, so flags stay identical on both sides; cross-wrapper caveat: python/go were measured with fsync off, rust with fsync on for batch categories.",
+    "Rust batch always writes .pre-edit.bak files (--no-backup has no effect on batch; verified: payload files correct, 50 extra .bak files). Consequences recorded honestly: write FAILS the driver count assert (100 files want 50) so strobe refused RunIncomplete at --pairs auto and on the retry at --pairs 20 (exit 4 both); edit/regex_replace token asserts pass, and the backup work is inside the measured head runs.",
+    "Margin and ci are percents of cpu.work (negative = head does less work). verdict_text is strobe's verbatim verdict; star_line is the verbatim primary verdict line.",
+    "Host quirk carried over: strobe A/B mode refuses console-attached trees on this machine (RunIncomplete, conhost.exe still running at exit). All recorded runs therefore launch the driver via pythonw and spawn the wrapper CREATE_NO_WINDOW; semantic work and flags unchanged.",
+    "edit and regex_grep REFUSED (Background) at --pairs auto and again on the single allowed retry at --pairs 20 (exit 4 both): strobe withdrew the verdict because other work ran on the target CPUs unevenly between sides. Recorded as refused with margin/ci null; no winner fabricated. regex_replace refused at auto and decided on its --pairs 20 retry; read and glob decided at --pairs auto (8 kept pairs)."
+  ]
+}
