@@ -175,6 +175,166 @@ def sha256_hex(raw):
     return _sha256_impl(raw).hexdigest()
 
 
+_LOCK_THREAD_LOCKS = {}
+_LOCK_THREAD_GUARD = None
+_LOCK_MOD = None
+_LOCK_DIR_READY = False
+
+
+def _lock_dir():
+    base = os.environ.get("TEMP") or os.environ.get("TMP") or os.environ.get("TMPDIR")
+    if not base:
+        base = "/tmp" if os.name != "nt" else os.path.abspath(".")
+    return os.path.join(base, "forgers-locks")
+
+
+_LOCK_SHA = None
+
+
+def _lock_key(path):
+    global _LOCK_SHA
+    ap = os.path.abspath(path)
+    if os.name == "nt":
+        ap = os.path.normcase(ap)
+    raw = os.fsencode(ap)
+    if _LOCK_SHA is None:
+        try:
+            from _sha2 import sha256 as _sha2_fn
+        except ImportError:
+            _sha2_fn = None
+        if _sha2_fn is not None:
+            _LOCK_SHA = lambda b: _sha2_fn(b).hexdigest()
+        else:
+            _LOCK_SHA = sha256_hex
+    return _LOCK_SHA(raw)
+
+
+def _lock_offset(key):
+    return int(key[:12], 16) + 1
+
+
+def _lock_file():
+    global _LOCK_DIR_READY
+    d = _lock_dir()
+    if not _LOCK_DIR_READY:
+        os.makedirs(d, exist_ok=True)
+        _LOCK_DIR_READY = True
+    return os.path.join(d, "targets.lock")
+
+
+def _os_lock(fd, key):
+    global _LOCK_MOD
+    if _LOCK_MOD is None:
+        if os.name == "nt":
+            import msvcrt
+
+            _LOCK_MOD = msvcrt
+        else:
+            import fcntl
+
+            _LOCK_MOD = fcntl
+    mod = _LOCK_MOD
+    off = _lock_offset(key)
+    if os.name == "nt":
+        import time
+
+        deadline = time.monotonic() + 60.0
+        delay = 0.001
+        while True:
+            os.lseek(fd, off, os.SEEK_SET)
+            try:
+                mod.locking(fd, mod.LK_NBLCK, 1)
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise OpError(f"{key[:12]}: timed out waiting for file lock")
+                time.sleep(delay)
+                if delay < 0.008:
+                    delay *= 2
+    else:
+        mod.lockf(fd, mod.LOCK_EX, 1, off)
+
+
+def _os_unlock(fd, key):
+    mod = _LOCK_MOD
+    if mod is None:
+        return
+    off = _lock_offset(key)
+    if os.name == "nt":
+        os.lseek(fd, off, os.SEEK_SET)
+        mod.locking(fd, mod.LK_UNLCK, 1)
+    else:
+        mod.lockf(fd, mod.LOCK_UN, 1, off)
+
+
+class _PathLocks:
+    """Cross-process exclusive locks serializing read-modify-write per target.
+
+    Each target maps to one byte of a shared lock file under
+    %TEMP%/forgers-locks at offset (first 48 bits of sha256 of the
+    normcased absolute target path) + 1, held with an OS byte-range lock.
+    The OS drops the lock when the process exits or is killed, so no stale
+    lock can remain. Multiple paths are acquired in sorted key order (no
+    deadlock); threads inside one process take a per-key mutex first because
+    Windows locks are per-process.
+    """
+
+    __slots__ = ("_keys", "_tls", "_fd", "_locked")
+
+    def __init__(self, paths):
+        self._keys = sorted({_lock_key(p) for p in paths if p is not None})
+        self._tls = []
+        self._fd = None
+        self._locked = []
+
+    def __enter__(self):
+        if not self._keys:
+            return self
+        global _LOCK_THREAD_GUARD
+        th = sys.modules.get("threading")
+        try:
+            if th is not None and th.active_count() > 1:
+                if _LOCK_THREAD_GUARD is None:
+                    _LOCK_THREAD_GUARD = th.Lock()
+                for key in self._keys:
+                    with _LOCK_THREAD_GUARD:
+                        tl = _LOCK_THREAD_LOCKS.get(key)
+                        if tl is None:
+                            tl = _LOCK_THREAD_LOCKS[key] = th.Lock()
+                    tl.acquire()
+                    self._tls.append(tl)
+            fd = os.open(_lock_file(), os.O_RDWR | os.O_CREAT, 0o666)
+            self._fd = fd
+            for key in self._keys:
+                _os_lock(fd, key)
+                self._locked.append(key)
+        except BaseException:
+            self._release()
+            raise
+        return self
+
+    def _release(self):
+        fd = self._fd
+        if fd is not None:
+            self._fd = None
+            while self._locked:
+                key = self._locked.pop()
+                try:
+                    _os_unlock(fd, key)
+                except OSError:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        while self._tls:
+            self._tls.pop().release()
+
+    def __exit__(self, exc_type, exc, tb):
+        self._release()
+        return False
+
+
 def _mkstemp(dir_path):
     # tempfile.mkstemp equivalent (same naming scheme) without importing
     # tempfile, whose import cost ~27ms over the interpreter floor here.
@@ -2279,6 +2439,16 @@ def core_file_op(op):
             op["file"] = path
     if not path:
         raise OpError(f"{kind}: missing file/path")
+    lock_paths = [path]
+    if kind == "rename":
+        dest_raw = op.get("to") or op.get("dest") or op.get("new_path") or op.get("destination")
+        if dest_raw:
+            lock_paths.append(str(dest_raw))
+    with _PathLocks(lock_paths):
+        return _core_file_op_locked(op, kind, path)
+
+
+def _core_file_op_locked(op, kind, path):
     cache = {}
     state = state_for(path, cache)
     if kind in ("delete", "rename"):
@@ -2719,6 +2889,30 @@ def op_batch(args):
     diff_enabled = not getattr(args, "no_diff", False) and not (
         isinstance(payload, dict) and payload.get("diff") is False
     )
+    lock_paths = []
+    if not dry_run:
+        for op in ops:
+            if not isinstance(op, dict):
+                continue
+            kind = op.get("op") or op.get("kind")
+            p = op_path(op)
+            if p is None and kind == "rename":
+                p = op.get("from")
+            if p is None:
+                p = getattr(args, "file", None)
+            if p is not None:
+                lock_paths.append(p)
+            if kind == "rename":
+                d = op.get("to") or op.get("dest") or op.get("new_path") or op.get("destination")
+                if d:
+                    lock_paths.append(str(d))
+    with _PathLocks(lock_paths):
+        return _batch_apply(ops, args, mode, dry_run, full_diff, diff_enabled)
+
+
+def _batch_apply(ops, args, mode, dry_run, full_diff, diff_enabled):
+    import json
+
     # validate EVERY op in memory first; write nothing on any failure
     cache = {}
     order = []
@@ -2887,10 +3081,11 @@ def op_write(args):
     if text is None:
         return fail("write needs --from FILE or --text TEXT")
     try:
-        state, _ = _standalone_write_op(args, "write", text)
+        with _PathLocks([args.file]):
+            state, _ = _standalone_write_op(args, "write", text)
+            write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"), orig_bytes=state.get("original_raw"))
     except OpError as e:
         return fail(f"{e}; file untouched")
-    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"), orig_bytes=state.get("original_raw"))
     _bom_note = "no BOM" if state.get("enc", "utf-8") == "utf-8" else "with BOM"
     print(f"{args.file}: written ({len(encode_text(state['current'], state.get('enc', 'utf-8')))} bytes, {_bom_note})")
     return 0
@@ -2901,10 +3096,11 @@ def op_append(args):
     if text is None:
         return fail("append needs --from FILE or --text TEXT")
     try:
-        state, _ = _standalone_write_op(args, "append", text)
+        with _PathLocks([args.file]):
+            state, _ = _standalone_write_op(args, "append", text)
+            write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"), orig_bytes=state.get("original_raw"))
     except OpError as e:
         return fail(f"{e}; file untouched")
-    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"), orig_bytes=state.get("original_raw"))
     print(f"{args.file}: appended {len(text.encode(ENC))} bytes")
     return 0
 
@@ -2933,16 +3129,18 @@ def op_replace(args):
         "backup": not getattr(args, "no_backup", False),
         "sync": not getattr(args, "no_fsync", False),
     }
+    dry = getattr(args, "dry_run", False)
     try:
-        cache = {}
-        state = state_for(args.file, cache)
-        found = apply_op_to_state(state, op)
+        with _PathLocks([] if dry else [args.file]):
+            cache = {}
+            state = state_for(args.file, cache)
+            found = apply_op_to_state(state, op)
+            if dry:
+                print(f"{args.file}: dry-run OK, {found} replacement(s) would apply")
+                return 0
+            write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"), orig_bytes=state.get("original_raw"))
     except OpError as e:
         return fail(f"{e}; file untouched")
-    if getattr(args, "dry_run", False):
-        print(f"{args.file}: dry-run OK, {found} replacement(s) would apply")
-        return 0
-    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"), orig_bytes=state.get("original_raw"))
     print(f"{args.file}: {found} replacement(s) applied")
     return 0
 
@@ -2967,16 +3165,18 @@ def op_regex(args):
         "backup": not getattr(args, "no_backup", False),
         "sync": not getattr(args, "no_fsync", False),
     }
+    dry = getattr(args, "dry_run", False)
     try:
-        cache = {}
-        state = state_for(args.file, cache)
-        found = apply_op_to_state(state, op)
+        with _PathLocks([] if dry else [args.file]):
+            cache = {}
+            state = state_for(args.file, cache)
+            found = apply_op_to_state(state, op)
+            if dry:
+                _write_stdout(unified_diff(args.file, state["original_text"], state["current"]))
+                return 0
+            write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"), orig_bytes=state.get("original_raw"))
     except OpError as e:
         return fail(f"{e}; file untouched")
-    if getattr(args, "dry_run", False):
-        _write_stdout(unified_diff(args.file, state["original_text"], state["current"]))
-        return 0
-    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"), orig_bytes=state.get("original_raw"))
     print(f"{args.file}: {found} replacement(s) applied")
     return 0
 
@@ -3002,16 +3202,18 @@ def op_json_set(args):
         "backup": not getattr(args, "no_backup", False),
         "sync": not getattr(args, "no_fsync", False),
     }
+    dry = getattr(args, "dry_run", False)
     try:
-        cache = {}
-        state = state_for(args.file, cache)
-        apply_op_to_state(state, op)
+        with _PathLocks([] if dry else [args.file]):
+            cache = {}
+            state = state_for(args.file, cache)
+            apply_op_to_state(state, op)
+            if dry:
+                print(f"{args.file}: dry-run OK, would set {args.key}")
+                return 0
+            write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"), orig_bytes=state.get("original_raw"))
     except OpError as e:
         return fail(f"{e}; file untouched")
-    if getattr(args, "dry_run", False):
-        print(f"{args.file}: dry-run OK, would set {args.key}")
-        return 0
-    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"), orig_bytes=state.get("original_raw"))
     print(f"{args.file}: set {args.key}")
     return 0
 
@@ -3027,16 +3229,18 @@ def _op_typed_set(args, kind):
         "backup": not getattr(args, "no_backup", False),
         "sync": not getattr(args, "no_fsync", False),
     }
+    dry = getattr(args, "dry_run", False)
     try:
-        cache = {}
-        state = state_for(args.file, cache)
-        apply_op_to_state(state, op)
+        with _PathLocks([] if dry else [args.file]):
+            cache = {}
+            state = state_for(args.file, cache)
+            apply_op_to_state(state, op)
+            if dry:
+                print(f"{args.file}: dry-run OK, would set {args.key}")
+                return 0
+            write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"), orig_bytes=state.get("original_raw"))
     except OpError as e:
         return fail(f"{e}; file untouched")
-    if getattr(args, "dry_run", False):
-        print(f"{args.file}: dry-run OK, would set {args.key}")
-        return 0
-    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"), orig_bytes=state.get("original_raw"))
     print(f"{args.file}: set {args.key}")
     return 0
 
@@ -3082,14 +3286,15 @@ def op_rename(args):
 
 def op_strip_bom(args):
     for path in args.files:
-        with open(path, "rb") as fh:
-            raw = fh.read()
-        if has_bom(raw):
-            text, _enc = decode_strict(raw, path)
-            write_atomic(path, text, backup=False, enc="utf-8")
-            print(f"{path}: BOM stripped")
-        else:
-            print(f"{path}: no BOM")
+        with _PathLocks([path]):
+            with open(path, "rb") as fh:
+                raw = fh.read()
+            if has_bom(raw):
+                text, _enc = decode_strict(raw, path)
+                write_atomic(path, text, backup=False, enc="utf-8")
+                print(f"{path}: BOM stripped")
+            else:
+                print(f"{path}: no BOM")
     return 0
 
 
