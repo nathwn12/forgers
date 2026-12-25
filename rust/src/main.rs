@@ -1628,6 +1628,21 @@ fn elide_line(line: &str) -> String {
     }
 }
 
+fn push_diff_line(out: &mut String, line: &str, full: bool) {
+    if full || line.len() <= 200 {
+        out.push_str(line);
+        return;
+    }
+    let count = line.chars().count();
+    if count <= 200 {
+        out.push_str(line);
+        return;
+    }
+    let cut = line.char_indices().nth(200).map(|(i, _)| i).unwrap_or(line.len());
+    out.push_str(&line[..cut]);
+    out.push_str(&format!("...[+{} chars]", count - 200));
+}
+
 fn core_read(path: &str, head: Option<i64>, tail: Option<i64>, lines: Option<&str>, full: bool) -> Res<String> {
     match streaming_read(path, head, tail, lines, full) {
         StreamRead::Done(r) => r,
@@ -3012,6 +3027,370 @@ fn rx_prefix_literals(rx: &Rx) -> Option<Vec<String>> {
     Some(out)
 }
 
+// Fast path for linear ASCII patterns: deterministic single-char steps plus
+// greedy/lazy single-char repeats, compiled to a small backtracking bytecode
+// VM over the UTF-8 bytes. Any construct outside that subset falls back to
+// the generic capture matcher below, so semantics stay identical.
+#[derive(Clone, Copy)]
+enum FInst {
+    Char(u8),
+    Class(u128),
+    Start,
+    End,
+    Save(usize),
+    Jmp(usize),
+    Split(usize, usize),
+    Match,
+}
+
+fn class_ascii_mask(neg: bool, ranges: &[(char, char)], kinds: &[ClassKind]) -> Option<u128> {
+    if neg {
+        return None;
+    }
+    let mut mask: u128 = 0;
+    for &(lo, hi) in ranges {
+        if hi as u32 >= 128 || lo > hi {
+            return None;
+        }
+        for c in lo as u32..=hi as u32 {
+            mask |= 1u128 << c;
+        }
+    }
+    for k in kinds {
+        if matches!(k, ClassKind::Digit) {
+            for c in b'0'..=b'9' {
+                mask |= 1u128 << c;
+            }
+        } else {
+            return None;
+        }
+    }
+    Some(mask)
+}
+
+fn compile_linear_rx(rx: &Rx) -> Option<Vec<FInst>> {
+    if rx.alts.len() != 1 {
+        return None;
+    }
+    fn seq(nodes: &[Node], prog: &mut Vec<FInst>) -> Option<()> {
+        for n in nodes {
+            match n {
+                Node::Char(c) => {
+                    if *c as u32 >= 128 {
+                        return None;
+                    }
+                    prog.push(FInst::Char(*c as u8));
+                }
+                Node::Class { neg, ranges, kinds } => {
+                    prog.push(FInst::Class(class_ascii_mask(*neg, ranges, kinds)?));
+                }
+                Node::Start => prog.push(FInst::Start),
+                Node::End => prog.push(FInst::End),
+                Node::Group { inner, index, .. } => {
+                    if inner.alts.len() != 1 {
+                        return None;
+                    }
+                    if *index >= 1 {
+                        prog.push(FInst::Save(2 * index));
+                    }
+                    seq(&inner.alts[0], prog)?;
+                    if *index >= 1 {
+                        prog.push(FInst::Save(2 * index + 1));
+                    }
+                }
+                Node::Repeat { node, min, max, lazy, possessive } => {
+                    if *possessive || *min > 4096 {
+                        return None;
+                    }
+                    let single = match &**node {
+                        Node::Char(c) => {
+                            if *c as u32 >= 128 {
+                                return None;
+                            }
+                            FInst::Char(*c as u8)
+                        }
+                        Node::Class { neg, ranges, kinds } => {
+                            FInst::Class(class_ascii_mask(*neg, ranges, kinds)?)
+                        }
+                        _ => return None,
+                    };
+                    for _ in 0..*min {
+                        prog.push(single);
+                    }
+                    match max {
+                        Some(mx) if *mx == *min => {}
+                        Some(mx) => {
+                            let extra = (*mx as usize).saturating_sub(*min as usize);
+                            if extra > 4096 {
+                                return None;
+                            }
+                            let mut splits: Vec<usize> = Vec::with_capacity(extra);
+                            for _ in 0..extra {
+                                splits.push(prog.len());
+                                prog.push(FInst::Split(0, 0));
+                                prog.push(single);
+                            }
+                            let after = prog.len();
+                            for sp in splits {
+                                prog[sp] = if *lazy {
+                                    FInst::Split(after, sp + 1)
+                                } else {
+                                    FInst::Split(sp + 1, after)
+                                };
+                            }
+                        }
+                        None => {
+                            let l1 = prog.len();
+                            prog.push(FInst::Split(0, 0));
+                            prog.push(single);
+                            prog.push(FInst::Jmp(l1));
+                            let after = prog.len();
+                            prog[l1] = if *lazy {
+                                FInst::Split(after, l1 + 1)
+                            } else {
+                                FInst::Split(l1 + 1, after)
+                            };
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+    let mut prog: Vec<FInst> = Vec::new();
+    seq(&rx.alts[0], &mut prog)?;
+    if prog.len() > 100000 {
+        return None;
+    }
+    prog.push(FInst::Match);
+    Some(prog)
+}
+
+fn fvm_backtrack(
+    stack: &mut Vec<(usize, usize, usize)>,
+    trail: &mut Vec<(usize, Option<usize>)>,
+    slots: &mut [Option<usize>],
+    pc: &mut usize,
+    sp: &mut usize,
+) -> bool {
+    match stack.pop() {
+        Some((npc, nsp, tlen)) => {
+            while trail.len() > tlen {
+                let (k, old) = trail.pop().unwrap();
+                slots[k] = old;
+            }
+            *pc = npc;
+            *sp = nsp;
+            true
+        }
+        None => false,
+    }
+}
+
+fn fvm_run(
+    prog: &[FInst],
+    bytes: &[u8],
+    start: usize,
+    slots: &mut [Option<usize>],
+    budget: &mut u64,
+) -> Result<Option<usize>, ()> {
+    let mut pc: usize = 0;
+    let mut sp: usize = start;
+    let mut stack: Vec<(usize, usize, usize)> = Vec::new();
+    let mut trail: Vec<(usize, Option<usize>)> = Vec::new();
+    loop {
+        if *budget == 0 {
+            return Err(());
+        }
+        *budget -= 1;
+        let ok = match prog[pc] {
+            FInst::Char(b) => {
+                if sp < bytes.len() && bytes[sp] == b {
+                    sp += 1;
+                    pc += 1;
+                    continue;
+                }
+                false
+            }
+            FInst::Class(mask) => {
+                if sp < bytes.len() && bytes[sp] < 128 && (mask >> bytes[sp]) & 1 == 1 {
+                    sp += 1;
+                    pc += 1;
+                    continue;
+                }
+                false
+            }
+            FInst::Start => {
+                if sp == 0 {
+                    pc += 1;
+                    continue;
+                }
+                false
+            }
+            FInst::End => {
+                let len = bytes.len();
+                let at_end = sp == len
+                    || (sp + 1 == len && bytes[sp] == b'\n')
+                    || (sp + 2 == len && bytes[sp] == b'\r' && bytes[sp + 1] == b'\n');
+                if at_end {
+                    pc += 1;
+                    continue;
+                }
+                false
+            }
+            FInst::Save(k) => {
+                trail.push((k, slots[k]));
+                slots[k] = Some(sp);
+                pc += 1;
+                continue;
+            }
+            FInst::Jmp(x) => {
+                pc = x;
+                continue;
+            }
+            FInst::Split(x, y) => {
+                stack.push((y, sp, trail.len()));
+                pc = x;
+                continue;
+            }
+            FInst::Match => return Ok(Some(sp)),
+        };
+        if !ok && !fvm_backtrack(&mut stack, &mut trail, slots, &mut pc, &mut sp) {
+            return Ok(None);
+        }
+    }
+}
+
+fn next_char_start(bytes: &[u8], pos: usize) -> usize {
+    let mut i = pos + 1;
+    while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+        i += 1;
+    }
+    i
+}
+
+fn apply_regex_linear(
+    text: &str,
+    rx: &Rx,
+    prog: &[FInst],
+    tokens: &[ReplTok],
+    names: &HashMap<String, usize>,
+    ngroups: usize,
+    spec: &CountSpec,
+    spec_str: &str,
+) -> Option<Res<(String, usize)>> {
+    let bytes = text.as_bytes();
+    let cands: Option<Vec<usize>> = rx_prefix_literals(rx).map(|lits| {
+        let mut offs: Vec<usize> = Vec::new();
+        for lit in &lits {
+            for (b, _) in text.match_indices(lit.as_str()) {
+                offs.push(b);
+            }
+        }
+        offs.sort_unstable();
+        offs.dedup();
+        offs
+    });
+    let mut budget: u64 = 20_000_000;
+    let mut slots: Vec<Option<usize>> = vec![None; 2 * (ngroups + 1)];
+    let mut result = String::with_capacity(text.len());
+    let mut last = 0usize;
+    let mut search_from = 0usize;
+    let mut found = 0usize;
+    let mut ci = 0usize;
+    loop {
+        if search_from > bytes.len() {
+            break;
+        }
+        let mut hit: Option<(usize, usize)> = None;
+        match &cands {
+            Some(cs) => {
+                while ci < cs.len() && cs[ci] < search_from {
+                    ci += 1;
+                }
+                while ci < cs.len() {
+                    let s = cs[ci];
+                    for v in slots.iter_mut() {
+                        *v = None;
+                    }
+                    match fvm_run(prog, bytes, s, &mut slots, &mut budget) {
+                        Ok(Some(e)) => {
+                            hit = Some((s, e));
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(()) => return None,
+                    }
+                    ci += 1;
+                }
+            }
+            None => {
+                let mut s = search_from;
+                while s <= bytes.len() {
+                    for v in slots.iter_mut() {
+                        *v = None;
+                    }
+                    match fvm_run(prog, bytes, s, &mut slots, &mut budget) {
+                        Ok(Some(e)) => {
+                            hit = Some((s, e));
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(()) => return None,
+                    }
+                    if s == bytes.len() {
+                        break;
+                    }
+                    s = next_char_start(bytes, s);
+                }
+            }
+        }
+        let (s, e) = match hit {
+            Some(h) => h,
+            None => break,
+        };
+        found += 1;
+        result.push_str(&text[last..s]);
+        for tok in tokens {
+            match tok {
+                ReplTok::Lit(t) => result.push_str(t),
+                ReplTok::Group(g) => {
+                    if *g == 0 {
+                        result.push_str(&text[s..e]);
+                    } else if let (Some(Some(gs)), Some(Some(ge))) =
+                        (slots.get(2 * g).copied(), slots.get(2 * g + 1).copied())
+                    {
+                        result.push_str(&text[gs..ge]);
+                    }
+                }
+                ReplTok::Name(nm) => {
+                    if let Some(idx) = names.get(nm) {
+                        if let (Some(Some(gs)), Some(Some(ge))) =
+                            (slots.get(2 * idx).copied(), slots.get(2 * idx + 1).copied())
+                        {
+                            result.push_str(&text[gs..ge]);
+                        }
+                    }
+                }
+            }
+        }
+        last = e;
+        if e > s {
+            search_from = e;
+        } else if e >= bytes.len() {
+            search_from = e + 1;
+        } else {
+            search_from = next_char_start(bytes, e);
+        }
+    }
+    if !count_ok(found, spec) {
+        return Some(Err(format!("count guard failed (expected {spec_str}, found {found})")));
+    }
+    result.push_str(&text[last..]);
+    Some(Ok((result, found)))
+}
+
 fn apply_regex(
     text: &str,
     pattern: &str,
@@ -3030,6 +3409,11 @@ fn apply_regex(
         return Err("unsupported regex construct: possessive quantifier".to_string());
     }
     let tokens = parse_repl_tokens(&repl_n, ngroups, &names)?;
+    if let Some(prog) = compile_linear_rx(&rx) {
+        if let Some(res) = apply_regex_linear(text, &rx, &prog, &tokens, &names, ngroups, spec, spec_str) {
+            return res;
+        }
+    }
     let txt: Vec<char> = text.chars().collect();
     let empty_caps: Caps = std::rc::Rc::new(vec![None; ngroups + 1]);
     let mut matches: Vec<(usize, usize, Caps)> = Vec::new();
@@ -3428,19 +3812,22 @@ fn walk_files_rel(base: &str) -> Vec<(String, String)> {
             Err(_) => return,
         };
         for entry in entries.flatten() {
-            let path = entry.path();
-            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            if is_dir {
+            let ft = match entry.file_type() {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            if ft.is_dir() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if name.eq_ignore_ascii_case(".git") {
                     continue;
                 }
-                rec(&path, base, out);
+                rec(&entry.path(), base, out);
             } else {
-                let is_file = match entry.file_type() {
-                    Ok(t) if t.is_symlink() => std::fs::metadata(&path).map(|m| m.is_file()).unwrap_or(false),
-                    Ok(t) => t.is_file(),
-                    Err(_) => std::fs::metadata(&path).map(|m| m.is_file()).unwrap_or(false),
+                let path = entry.path();
+                let is_file = if ft.is_symlink() {
+                    std::fs::metadata(&path).map(|m| m.is_file()).unwrap_or(false)
+                } else {
+                    ft.is_file()
                 };
                 if is_file {
                     if let Ok(rel) = path.strip_prefix(base) {
@@ -3452,6 +3839,58 @@ fn walk_files_rel(base: &str) -> Vec<(String, String)> {
         }
     }
     rec(&base_path, &base_path, &mut out);
+    out
+}
+
+fn walk_files_rel_only(base: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if basename_is_git(base) {
+        return out;
+    }
+    fn rec(dir: &Path, prefix: &str, out: &mut Vec<String>) {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(_) => return,
+        };
+        for entry in entries.flatten() {
+            let ft = match entry.file_type() {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            let name_os = entry.file_name();
+            if ft.is_dir() {
+                let name = name_os.to_string_lossy();
+                if name.eq_ignore_ascii_case(".git") {
+                    continue;
+                }
+                let child = if prefix.is_empty() {
+                    name.into_owned()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                rec(&entry.path(), &child, out);
+            } else {
+                let is_file = if ft.is_symlink() {
+                    std::fs::metadata(entry.path()).map(|m| m.is_file()).unwrap_or(false)
+                } else {
+                    ft.is_file()
+                };
+                if is_file {
+                    let name = name_os.to_string_lossy();
+                    if prefix.is_empty() {
+                        out.push(name.into_owned());
+                    } else {
+                        let mut s = String::with_capacity(prefix.len() + 1 + name.len());
+                        s.push_str(prefix);
+                        s.push('/');
+                        s.push_str(&name);
+                        out.push(s);
+                    }
+                }
+            }
+        }
+    }
+    rec(Path::new(base), "", &mut out);
     out
 }
 
@@ -3602,6 +4041,140 @@ fn glob_segs_match_c(psegs: &[Option<Vec<FnTok>>], tsegs: &[Vec<char>]) -> bool 
     rec(psegs, tsegs, 0, 0, &mut HashMap::new())
 }
 
+
+fn fnmatch_match_ascii(toks: &[FnTok], text: &str) -> Option<bool> {
+    if !text.is_ascii() {
+        return None;
+    }
+    for t in toks {
+        match t {
+            FnTok::Star | FnTok::Any => {}
+            FnTok::Ch(c) => {
+                if !c.is_ascii() {
+                    return None;
+                }
+            }
+            FnTok::Cls(_, ranges) => {
+                for &(lo, hi) in ranges {
+                    if !lo.is_ascii() || !hi.is_ascii() {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    let t = text.as_bytes();
+    let nt = toks.len();
+    let mut ti = 0usize;
+    let mut si = 0usize;
+    let mut star: Option<(usize, usize)> = None;
+    while si < t.len() {
+        if ti < nt {
+            match &toks[ti] {
+                FnTok::Star => {
+                    star = Some((ti, si));
+                    ti += 1;
+                    continue;
+                }
+                FnTok::Any => {
+                    ti += 1;
+                    si += 1;
+                    continue;
+                }
+                FnTok::Ch(c) => {
+                    if t[si].to_ascii_lowercase() == *c as u8 {
+                        ti += 1;
+                        si += 1;
+                        continue;
+                    }
+                }
+                FnTok::Cls(neg, ranges) => {
+                    let b = t[si].to_ascii_lowercase() as char;
+                    let hit = ranges.iter().any(|(lo, hi)| *lo <= b && b <= *hi);
+                    if hit != *neg {
+                        ti += 1;
+                        si += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        match star {
+            Some((st, ss)) => {
+                si = ss + 1;
+                star = Some((st, ss + 1));
+                ti = st + 1;
+            }
+            None => return Some(false),
+        }
+    }
+    while ti < nt && matches!(toks[ti], FnTok::Star) {
+        ti += 1;
+    }
+    Some(ti == nt)
+}
+
+fn seg_match_fast(p: &Option<Vec<FnTok>>, seg: &str) -> bool {
+    match p {
+        Some(toks) => match fnmatch_match_ascii(toks, seg) {
+            Some(v) => v,
+            None => fnmatch_match_str(toks, seg),
+        },
+        None => false,
+    }
+}
+
+fn glob_segs_match_fast(psegs: &[Option<Vec<FnTok>>], rel: &str) -> bool {
+    let count = rel.bytes().filter(|&b| b == b'/').count() + 1;
+    let mut arr: [&str; 16] = [""; 16];
+    let heap: Vec<&str>;
+    let tsegs: &[&str] = if count <= 16 {
+        for (k, s) in rel.split('/').enumerate() {
+            arr[k] = s;
+        }
+        &arr[..count]
+    } else {
+        heap = rel.split('/').collect();
+        &heap
+    };
+    let np = psegs.len() + 1;
+    let nt = tsegs.len() + 1;
+    fn rec(
+        psegs: &[Option<Vec<FnTok>>],
+        tsegs: &[&str],
+        i: usize,
+        j: usize,
+        memo: &mut [u8],
+        nt: usize,
+    ) -> bool {
+        let key = i * nt + j;
+        let m = memo[key];
+        if m != 0 {
+            return m == 2;
+        }
+        let res = if i >= psegs.len() {
+            j >= tsegs.len()
+        } else if psegs[i].is_none() {
+            (j..=tsegs.len()).any(|k| rec(psegs, tsegs, i + 1, k, memo, nt))
+        } else if j >= tsegs.len() {
+            false
+        } else if !seg_match_fast(&psegs[i], tsegs[j]) {
+            false
+        } else {
+            rec(psegs, tsegs, i + 1, j + 1, memo, nt)
+        };
+        memo[key] = if res { 2 } else { 1 };
+        res
+    }
+    if np * nt <= 256 {
+        let mut memo = [0u8; 256];
+        rec(psegs, tsegs, 0, 0, &mut memo[..np * nt], nt)
+    } else {
+        let mut memo = vec![0u8; np * nt];
+        rec(psegs, tsegs, 0, 0, &mut memo, nt)
+    }
+}
+
 fn core_glob(patterns: &[String], root: &str) -> Vec<String> {
     let mut results: BTreeSet<String> = BTreeSet::new();
     for raw in patterns {
@@ -3650,8 +4223,7 @@ fn core_glob(patterns: &[String], root: &str) -> Vec<String> {
                 base = "/".to_string();
             }
             for (full, rel) in walk_files_rel(&base) {
-                let tsegs = glob_tsegs(&rel);
-                if glob_segs_match_c(&slow, &tsegs) {
+                if glob_segs_match_fast(&slow, &rel) {
                     results.insert(full.replace('\\', "/"));
                 }
             }
@@ -3687,9 +4259,8 @@ fn core_glob(patterns: &[String], root: &str) -> Vec<String> {
                 (root_s.to_string(), String::new())
             };
             let slow = glob_compile_segs(&segs);
-            for (_full, rel) in walk_files_rel(&base) {
-                let tsegs = glob_tsegs(&rel);
-                if glob_segs_match_c(&slow, &tsegs) {
+            for rel in walk_files_rel_only(&base) {
+                if glob_segs_match_fast(&slow, &rel) {
                     results.insert(format!("{prefix_out}{rel}"));
                 }
             }
@@ -4315,7 +4886,7 @@ fn unified_diff(path: &str, old: &str, new: &str, full: bool) -> String {
         old_before[i + 1] = old_before[i] + if *t == '+' { 0 } else { 1 };
         new_before[i + 1] = new_before[i] + if *t == '-' { 0 } else { 1 };
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(old.len() + new.len() + 64);
     out.push_str(&format!("--- {path}{nl}+++ {path}{nl}"));
     for (s, e) in hunks {
         let oc = old_before[e] - old_before[s];
@@ -4329,11 +4900,7 @@ fn unified_diff(path: &str, old: &str, new: &str, full: bool) -> String {
             out.push(*t);
             // Content lines only (the ---/+++/@@ headers above are never
             // elided): cap at 200 unicode scalars unless opted out.
-            if full {
-                out.push_str(line);
-            } else {
-                out.push_str(&elide_line(line));
-            }
+            push_diff_line(&mut out, line, full);
             // A final line without a newline terminates with LF (and so
             // does its marker) even in CRLF patches, matching git diff.
             let term = if *marker { "\n" } else { nl };
@@ -4354,7 +4921,7 @@ fn delete_diff(path: &str, old: &str, full: bool) -> String {
         dominant_nl(old)
     };
     let lines: Vec<&str> = old.lines().collect();
-    let mut out = String::new();
+    let mut out = String::with_capacity(old.len() + 96);
     out.push_str(&format!(
         "--- a/{path}{nl}+++ /dev/null{nl}@@ -{} +0,0 @@{nl}",
         format_range(0, lines.len())
@@ -4362,11 +4929,7 @@ fn delete_diff(path: &str, old: &str, full: bool) -> String {
     let no_nl = !old.is_empty() && !old.ends_with('\n') && !lines.is_empty();
     for (idx, line) in lines.iter().enumerate() {
         out.push('-');
-        if full {
-            out.push_str(line);
-        } else {
-            out.push_str(&elide_line(line));
-        }
+        push_diff_line(&mut out, line, full);
         if no_nl && idx + 1 == lines.len() {
             out.push('\n');
         } else {
@@ -4382,7 +4945,7 @@ fn delete_diff(path: &str, old: &str, full: bool) -> String {
 
 fn creation_diff(path: &str, new: &str, full: bool, nl: &str) -> String {
     let lines: Vec<&str> = new.lines().collect();
-    let mut out = String::new();
+    let mut out = String::with_capacity(new.len() + 96);
     out.push_str(&format!(
         "--- /dev/null{nl}+++ b/{path}{nl}@@ -0,0 +{} @@{nl}",
         format_range(0, lines.len())
@@ -4390,11 +4953,7 @@ fn creation_diff(path: &str, new: &str, full: bool, nl: &str) -> String {
     let no_nl = !new.is_empty() && !new.ends_with('\n') && !lines.is_empty();
     for (idx, line) in lines.iter().enumerate() {
         out.push('+');
-        if full {
-            out.push_str(line);
-        } else {
-            out.push_str(&elide_line(line));
-        }
+        push_diff_line(&mut out, line, full);
         if no_nl && idx + 1 == lines.len() {
             out.push('\n');
         } else {
@@ -5532,6 +6091,25 @@ fn cmd_check(args: &[String]) -> i32 {
     if bad > 0 { 1 } else { 0 }
 }
 
+fn write_stdout_all(data: &str) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::FromRawHandle;
+        extern "system" {
+            fn GetStdHandle(n_std_handle: u32) -> *mut std::ffi::c_void;
+        }
+        let h = unsafe { GetStdHandle((-11i32) as u32) };
+        if !h.is_null() && h != (-1isize) as *mut std::ffi::c_void {
+            let mut f = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(h) });
+            if f.write_all(data.as_bytes()).is_ok() {
+                return;
+            }
+        }
+    }
+    print!("{data}");
+    let _ = std::io::stdout().flush();
+}
+
 fn cmd_batch(args: &[String]) -> i32 {
     let parsed = match parse_cli(args, &["ops", "mode"], &["dry-run", "no-diff", "full", "no-backup", "no-fsync"], 1, 1) {
         Ok(p) => p,
@@ -5563,8 +6141,7 @@ fn cmd_batch(args: &[String]) -> i32 {
     };
     match run_batch(&payload, parsed.get("mode"), parsed.has("dry-run"), parsed.has("no-diff"), parsed.has("full"), parsed.has("no-backup"), parsed.has("no-fsync")) {
         Ok(diffs) => {
-            print!("{diffs}");
-            let _ = std::io::stdout().flush();
+            write_stdout_all(&diffs);
             0
         }
         Err(e) => cli_fail(&e),
