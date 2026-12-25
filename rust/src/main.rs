@@ -1,7 +1,7 @@
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -152,8 +152,10 @@ fn decode_strict(raw: &[u8], path: &str) -> Res<(String, Enc)> {
     match enc {
         Enc::Utf8 => {
             let bytes = if raw.starts_with(BOM) { &raw[BOM.len()..] } else { raw };
-            let text = String::from_utf8(bytes.to_vec())
-                .map_err(|_| format!("{path}: cannot decode as utf-8 text"))?;
+            let text = match std::str::from_utf8(bytes) {
+                Ok(s) => s.to_string(),
+                Err(_) => return Err(format!("{path}: cannot decode as utf-8 text")),
+            };
             Ok((text, enc))
         }
         Enc::Utf16Le => Ok((decode_utf16_units(&raw[2..], false, path)?, enc)),
@@ -216,9 +218,16 @@ fn encode_text(text: &str, enc: Enc) -> Res<Vec<u8>> {
 }
 
 fn validate_encodable(text: &str, enc: Enc, path: &str) -> Res<()> {
-    encode_text(text, enc)
-        .map(|_| ())
-        .map_err(|e| format!("{path}: {e}"))
+    // UTF-8/UTF-16 encodings cannot fail; only Latin-1 needs the check
+    // (avoids a full encode copy on every mutating op).
+    if enc == Enc::Latin1 {
+        for ch in text.chars() {
+            if ch as u32 > 0xFF {
+                return Err(format!("{path}: cannot encode as latin-1 text"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_raw(path: &str) -> Res<Vec<u8>> {
@@ -1517,8 +1526,369 @@ fn elide_line(line: &str) -> String {
 }
 
 fn core_read(path: &str, head: Option<i64>, tail: Option<i64>, lines: Option<&str>, full: bool) -> Res<String> {
-    let raw = read_raw(path)?;
-    read_from_raw(&raw, path, head, tail, lines, full)
+    match streaming_read(path, head, tail, lines, full) {
+        StreamRead::Done(r) => r,
+        StreamRead::Fallback => {
+            let raw = read_raw(path)?;
+            read_from_raw(&raw, path, head, tail, lines, full)
+        }
+    }
+}
+
+enum StreamRead {
+    Done(Res<String>),
+    Fallback,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum WindowSpec {
+    Forward { start: i64, end: Option<i64> },
+    Tail { n: i64 },
+    Whole,
+}
+
+// Mirrors read_from_raw window precedence: lines > head > tail > whole.
+fn parse_window(lines: Option<&str>, head: Option<i64>, tail: Option<i64>) -> Res<WindowSpec> {
+    if let Some(spec) = lines {
+        let (a, b) = match spec.split_once('-') {
+            Some((x, y)) => (x, y),
+            None => (spec, ""),
+        };
+        let start: i64 = if a.trim().is_empty() {
+            1
+        } else {
+            a.trim()
+                .parse()
+                .map_err(|_| format!("invalid lines range {spec:?}"))?
+        };
+        let end: Option<i64> = if b.trim().is_empty() {
+            None
+        } else {
+            Some(
+                b.trim()
+                    .parse()
+                    .map_err(|_| format!("invalid lines range {spec:?}"))?,
+            )
+        };
+        return Ok(WindowSpec::Forward {
+            start: start.max(1),
+            end,
+        });
+    }
+    if let Some(h) = head {
+        return Ok(WindowSpec::Forward {
+            start: 1,
+            end: Some(h),
+        });
+    }
+    if let Some(t) = tail {
+        return Ok(WindowSpec::Tail { n: t });
+    }
+    Ok(WindowSpec::Whole)
+}
+
+fn format_read_lines(lines: &[String], full: bool) -> String {
+    let mut out = if full {
+        lines.join("\n")
+    } else {
+        lines
+            .iter()
+            .map(|l| elide_line(l))
+            .collect::<Vec<String>>()
+            .join("\n")
+    };
+    if !lines.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+fn decode_line(raw: &[u8], strip_bom: bool) -> Result<String, ()> {
+    let bytes = raw.strip_suffix(b"\n").unwrap_or(raw);
+    let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    let bytes = if strip_bom {
+        bytes.strip_prefix(BOM).unwrap_or(bytes)
+    } else {
+        bytes
+    };
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Ok(s.to_string()),
+        Err(_) => Err(()),
+    }
+}
+
+// Collect decoded (unelided) lines in [start, end]; stop after end.
+// Err(()) on any decode failure so the caller can fall back whole-file.
+fn collect_window_forward<R: BufRead>(
+    reader: &mut R,
+    start: i64,
+    end: Option<i64>,
+    strip_bom_first: bool,
+) -> Result<Vec<String>, ()> {
+    let mut out: Vec<String> = Vec::new();
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut lineno: i64 = 0;
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => return Err(()),
+        }
+        lineno += 1;
+        let text = decode_line(&buf, strip_bom_first && lineno == 1)?;
+        if lineno >= start && end.map_or(true, |e| lineno <= e) {
+            out.push(text);
+        }
+        if let Some(e) = end {
+            if lineno >= e {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn collect_all_lines<R: BufRead>(reader: &mut R, strip_bom_first: bool) -> Result<Vec<String>, ()> {
+    let mut out: Vec<String> = Vec::new();
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut lineno: i64 = 0;
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => return Err(()),
+        }
+        lineno += 1;
+        out.push(decode_line(&buf, strip_bom_first && lineno == 1)?);
+    }
+    Ok(out)
+}
+
+// Byte offset just past the count-th newline at/after `from` (len if fewer).
+fn byte_offset_after_nlines(bytes: &[u8], from: usize, count: usize) -> usize {
+    if count == 0 {
+        return from;
+    }
+    let mut seen = 0usize;
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            seen += 1;
+            if seen == count {
+                return i + 1;
+            }
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+// Start offset of the last n lines within `bytes` (slice-relative).
+fn tail_start_offset_slice(bytes: &[u8], n: i64) -> usize {
+    if n <= 0 || bytes.is_empty() {
+        return 0;
+    }
+    let want = n as usize;
+    let mut end = bytes.len();
+    if bytes[end - 1] == b'\n' {
+        end -= 1;
+    }
+    let mut count = 0usize;
+    let mut i = end;
+    while i > 0 {
+        i -= 1;
+        if bytes[i] == b'\n' {
+            count += 1;
+            if count == want {
+                return i + 1;
+            }
+        }
+    }
+    0
+}
+
+fn streaming_read(
+    path: &str,
+    head: Option<i64>,
+    tail: Option<i64>,
+    lines: Option<&str>,
+    full: bool,
+) -> StreamRead {
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return StreamRead::Fallback,
+    };
+    // 8KB header guard: UTF-16 tiers and invalid UTF-8 fall back to the
+    // whole-file path; NUL in the guard is the binary refusal (same
+    // precedence as decode_target: binary before range-parse errors).
+    let mut guard = [0u8; 8192];
+    let mut n = 0usize;
+    while n < guard.len() {
+        match file.read(&mut guard[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(_) => return StreamRead::Fallback,
+        }
+    }
+    let guard = &guard[..n];
+    if guard.starts_with(&[0xFF, 0xFE]) || guard.starts_with(&[0xFE, 0xFF]) {
+        return StreamRead::Fallback;
+    }
+    if guard.contains(&0) {
+        return StreamRead::Done(Err(binary_err(path)));
+    }
+    let strip_bom = guard.starts_with(BOM);
+    if std::str::from_utf8(if strip_bom { &guard[BOM.len()..] } else { guard }).is_err() {
+        return StreamRead::Fallback;
+    }
+    let spec = match parse_window(lines, head, tail) {
+        Ok(s) => s,
+        Err(e) => return StreamRead::Done(Err(e)),
+    };
+    match spec {
+        WindowSpec::Whole => StreamRead::Fallback,
+        WindowSpec::Forward { start, end } => {
+            if let Some(e) = end {
+                if e < start {
+                    return StreamRead::Done(Ok(String::new()));
+                }
+            }
+            if file.seek(SeekFrom::Start(0)).is_err() {
+                return StreamRead::Fallback;
+            }
+            let mut reader = BufReader::with_capacity(65536, &file);
+            match collect_window_forward(&mut reader, start, end, strip_bom) {
+                Ok(ls) => StreamRead::Done(Ok(format_read_lines(&ls, full))),
+                Err(()) => StreamRead::Fallback,
+            }
+        }
+        WindowSpec::Tail { n: t } => {
+            if t <= 0 {
+                return StreamRead::Done(Ok(String::new()));
+            }
+            let len = match file.metadata() {
+                Ok(md) => md.len(),
+                Err(_) => return StreamRead::Fallback,
+            };
+            if len == 0 {
+                return StreamRead::Done(Ok(String::new()));
+            }
+            // Backward 64KB segment scan for the newline ending the
+            // (total - t)-th line; a trailing final newline does not
+            // start a new line.
+            let start_off = match tail_start_offset_file(&mut file, len, t) {
+                Ok(v) => v,
+                Err(_) => return StreamRead::Fallback,
+            };
+            if file.seek(SeekFrom::Start(start_off)).is_err() {
+                return StreamRead::Fallback;
+            }
+            let mut reader = BufReader::with_capacity(65536, &file);
+            match collect_all_lines(&mut reader, strip_bom && start_off == 0) {
+                Ok(mut all) => {
+                    let keep = (t as usize).min(all.len());
+                    let from = all.len() - keep;
+                    let tail_lines: Vec<String> = all.drain(from..).collect();
+                    StreamRead::Done(Ok(format_read_lines(&tail_lines, full)))
+                }
+                Err(()) => StreamRead::Fallback,
+            }
+        }
+    }
+}
+
+fn tail_start_offset_file(file: &mut std::fs::File, len: u64, t: i64) -> std::io::Result<u64> {
+    if len == 0 || t <= 0 {
+        return Ok(0);
+    }
+    let want = t as u64;
+    file.seek(SeekFrom::Start(len - 1))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last)?;
+    let mut end = len;
+    if last[0] == b'\n' {
+        end -= 1;
+    }
+    let mut count: u64 = 0;
+    let mut pos = end;
+    let mut buf = vec![0u8; 65536];
+    while pos > 0 {
+        let chunk_start = pos.saturating_sub(65536);
+        let chunk_len = (pos - chunk_start) as usize;
+        file.seek(SeekFrom::Start(chunk_start))?;
+        file.read_exact(&mut buf[..chunk_len])?;
+        let mut i = chunk_len;
+        while i > 0 {
+            i -= 1;
+            if buf[i] == b'\n' {
+                count += 1;
+                if count == want {
+                    return Ok(chunk_start + i as u64 + 1);
+                }
+            }
+        }
+        pos = chunk_start;
+    }
+    Ok(0)
+}
+
+// Windowed extraction from already-read bytes (serve cache-miss path:
+// the caller still needs whole-file sha256, but decoding stays
+// proportional to the window on the UTF-8 tier).
+fn read_from_raw_windowed(
+    raw: &[u8],
+    path: &str,
+    head: Option<i64>,
+    tail: Option<i64>,
+    lines: Option<&str>,
+    full: bool,
+) -> Res<String> {
+    if sniff_enc(raw) != Enc::Utf8 {
+        return read_from_raw(raw, path, head, tail, lines, full);
+    }
+    if raw[..raw.len().min(8192)].contains(&0) {
+        return Err(binary_err(path));
+    }
+    let spec = parse_window(lines, head, tail)?;
+    let bom = if raw.starts_with(BOM) { BOM.len() } else { 0 };
+    match spec {
+        WindowSpec::Whole => read_from_raw(raw, path, head, tail, lines, full),
+        WindowSpec::Forward { start, end } => {
+            if let Some(e) = end {
+                if e < start {
+                    return Ok(String::new());
+                }
+            }
+            let sb = byte_offset_after_nlines(raw, bom, (start - 1).max(0) as usize);
+            let eb = match end {
+                Some(e) => byte_offset_after_nlines(raw, bom, e.max(0) as usize),
+                None => raw.len(),
+            };
+            match std::str::from_utf8(&raw[sb..eb]) {
+                Ok(t) => {
+                    let ls: Vec<String> = t.lines().map(|s| s.to_string()).collect();
+                    Ok(format_read_lines(&ls, full))
+                }
+                Err(_) => read_from_raw(raw, path, head, tail, lines, full),
+            }
+        }
+        WindowSpec::Tail { n: t } => {
+            if t <= 0 {
+                return Ok(String::new());
+            }
+            let sb = bom + tail_start_offset_slice(&raw[bom..], t);
+            match std::str::from_utf8(&raw[sb..]) {
+                Ok(text) => {
+                    let all: Vec<String> = text.lines().map(|s| s.to_string()).collect();
+                    let keep = (t as usize).min(all.len());
+                    Ok(format_read_lines(&all[all.len() - keep..], full))
+                }
+                Err(_) => read_from_raw(raw, path, head, tail, lines, full),
+            }
+        }
+    }
 }
 
 fn read_from_raw(raw: &[u8], path: &str, head: Option<i64>, tail: Option<i64>, lines: Option<&str>, full: bool) -> Res<String> {
@@ -2522,6 +2892,16 @@ fn apply_regex(
     Ok((result, found))
 }
 
+fn is_literal_pattern(p: &str) -> bool {
+    !p.bytes().any(|b| {
+        matches!(
+            b,
+            b'.' | b'*' | b'+' | b'?' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'^' | b'$'
+                | b'|' | b'\\'
+        )
+    })
+}
+
 fn core_grep(
     pattern: &str,
     files: &[String],
@@ -2530,7 +2910,8 @@ fn core_grep(
     full: bool,
     glob_pat: Option<&str>,
 ) -> Res<(String, usize, Vec<String>, bool)> {
-    let rx = rx_parse(pattern)?;
+    let literal = !ignore_case && is_literal_pattern(pattern);
+    let rx = if literal { None } else { Some(rx_parse(pattern)?) };
     let expanded: Vec<String> = expand_grep_paths(files, glob_pat);
     let files: &[String] = &expanded;
     let mut out: Vec<String> = Vec::new();
@@ -2579,7 +2960,12 @@ fn core_grep(
             }
         };
         for (i, line) in text.lines().enumerate() {
-            if rx_search(&rx, line, ignore_case) {
+            let matched = if literal {
+                line.contains(pattern)
+            } else {
+                rx_search(rx.as_ref().unwrap(), line, ignore_case)
+            };
+            if matched {
                 if max_matches > 0 && out.len() >= max_matches {
                     truncated = true;
                     break 'outer;
@@ -3120,8 +3506,7 @@ fn apply_in_memory(st: &mut FileState, op: &Value) -> Res<String> {
     }
     if let Some(exp) = op_expect_hash(op) {
         if let Some(raw) = &st.orig_raw {
-            let raw_clone = raw.clone();
-            guard_hash(&st.path, &raw_clone, st.cur.as_deref(), st.enc, &exp)?;
+            guard_hash(&st.path, raw, st.cur.as_deref(), st.enc, &exp)?;
         }
     }
     match kind.as_str() {
@@ -3761,7 +4146,7 @@ fn batch_rename_op(
     Ok(())
 }
 
-fn run_batch(payload: &Value, cli_mode: Option<&str>, cli_dry: bool, cli_no_diff: bool, cli_full: bool) -> Res<String> {
+fn run_batch(payload: &Value, cli_mode: Option<&str>, cli_dry: bool, cli_no_diff: bool, cli_full: bool, cli_no_backup: bool, cli_no_fsync: bool) -> Res<String> {
     let (ops_arr, mode, dry_run): (Vec<Value>, String, bool) = match payload {
         Value::Array(a) => (
             a.clone(),
@@ -3878,7 +4263,7 @@ fn run_batch(payload: &Value, cli_mode: Option<&str>, cli_dry: bool, cli_no_diff
         match act {
             PhysAction::Delete { path, backup } => {
                 if std::fs::symlink_metadata(path).is_ok() {
-                    do_delete_physical(path, *backup)?;
+                    do_delete_physical(path, *backup && !cli_no_backup)?;
                 }
             }
             PhysAction::Rename { from, to } => {
@@ -3907,8 +4292,8 @@ fn run_batch(payload: &Value, cli_mode: Option<&str>, cli_dry: bool, cli_no_diff
                 .iter()
                 .map(|st| {
                     scope.spawn(move || {
-                        let bk = if st.created_via_rename { false } else { st.backup };
-                        write_atomic(&st.path, st.cur.as_deref().unwrap_or(""), bk, st.sync, st.orig_raw.as_deref(), st.enc)
+                        let bk = if st.created_via_rename { false } else { st.backup && !cli_no_backup };
+                        write_atomic(&st.path, st.cur.as_deref().unwrap_or(""), bk, st.sync && !cli_no_fsync, st.orig_raw.as_deref(), st.enc)
                     })
                 })
                 .collect();
@@ -3922,8 +4307,8 @@ fn run_batch(payload: &Value, cli_mode: Option<&str>, cli_dry: bool, cli_no_diff
         }
     } else {
         for st in &to_write {
-            let bk = if st.created_via_rename { false } else { st.backup };
-            write_atomic(&st.path, st.cur.as_deref().unwrap_or(""), bk, st.sync, st.orig_raw.as_deref(), st.enc)?;
+            let bk = if st.created_via_rename { false } else { st.backup && !cli_no_backup };
+            write_atomic(&st.path, st.cur.as_deref().unwrap_or(""), bk, st.sync && !cli_no_fsync, st.orig_raw.as_deref(), st.enc)?;
         }
     }
     Ok(diffs)
@@ -3944,6 +4329,16 @@ struct ReadCacheEntry {
     sha256: String,
     out: String,
     lines: usize,
+    mtime_ns: u128,
+    size: u64,
+}
+
+fn mtime_ns(md: &std::fs::Metadata) -> u128 {
+    md.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
 }
 
 struct ReadCache {
@@ -3969,6 +4364,10 @@ impl ReadCache {
             let oldest = self.order.remove(0);
             self.map.remove(&oldest);
         }
+    }
+    fn invalidate_path(&mut self, path: &str) {
+        self.order.retain(|k| k.path != path);
+        self.map.retain(|k, _| k.path != path);
     }
 }
 
@@ -4040,6 +4439,11 @@ fn execute_op(req: &Value, cache: Option<&Arc<Mutex<ReadCache>>>) -> Res<String>
             st.sync = op_bool(req, "sync", true);
             let msg = apply_in_memory(&mut st, req)?;
             write_atomic(&path, st.cur.as_deref().unwrap_or(""), st.backup, st.sync, st.orig_raw.as_deref(), st.enc)?;
+            if let Some(c) = cache {
+                c.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .invalidate_path(&path);
+            }
             Ok(msg)
         }
         "delete" => {
@@ -4054,6 +4458,11 @@ fn execute_op(req: &Value, cache: Option<&Arc<Mutex<ReadCache>>>) -> Res<String>
             }
             let backup = op_bool(req, "backup", true);
             do_delete_physical(&path, backup)?;
+            if let Some(c) = cache {
+                c.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .invalidate_path(&path);
+            }
             Ok(format!("deleted {path}"))
         }
         "rename" => {
@@ -4072,6 +4481,11 @@ fn execute_op(req: &Value, cache: Option<&Arc<Mutex<ReadCache>>>) -> Res<String>
                 guard_hash(&from, &raw, None, Enc::Utf8, &exp)?;
             }
             do_rename_physical(&from, &to)?;
+            if let Some(c) = cache {
+                let mut g = c.lock().unwrap_or_else(|p| p.into_inner());
+                g.invalidate_path(&from);
+                g.invalidate_path(&to);
+            }
             Ok(format!("renamed {from} -> {to}"))
         }
         "read" => {
@@ -4089,30 +4503,40 @@ fn execute_op(req: &Value, cache: Option<&Arc<Mutex<ReadCache>>>) -> Res<String>
                     lines: lines_s.clone(),
                     full,
                 };
-                let raw = read_raw(&path)?;
-                let sha = sha256_hex(&raw);
+                // Stat-keyed stub hit: identical re-read returns UNCHANGED
+                // without re-reading or re-hashing the file. Own mutating
+                // ops invalidate explicitly (see mutating branches).
+                let statkey: Option<(u128, u64)> = std::fs::metadata(&path)
+                    .ok()
+                    .map(|md| (mtime_ns(&md), md.len()));
                 if !full {
-                    let hit = {
-                        let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-                        guard
-                            .get(&key)
-                            .filter(|e| e.sha256 == sha)
-                            .map(|e| e.lines)
-                    };
-                    if let Some(lines_count) = hit {
-                        return Ok(format!(
-                            "UNCHANGED sha256:{} bytes:{} lines:{}",
-                            &sha[..12],
-                            raw.len(),
-                            lines_count
-                        ));
+                    if let Some((m_ns, size)) = statkey {
+                        let hit = {
+                            let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+                            guard
+                                .get(&key)
+                                .filter(|e| e.mtime_ns == m_ns && e.size == size)
+                                .map(|e| (e.sha256.clone(), e.lines))
+                        };
+                        if let Some((sha, lines_count)) = hit {
+                            return Ok(format!(
+                                "UNCHANGED sha256:{} bytes:{} lines:{}",
+                                &sha[..12],
+                                size,
+                                lines_count
+                            ));
+                        }
                     }
                 }
-                let out = read_from_raw(&raw, &path, head, tail, lines_s.as_deref(), full)?;
+                let raw = read_raw(&path)?;
+                let sha = sha256_hex(&raw);
+                let out = read_from_raw_windowed(&raw, &path, head, tail, lines_s.as_deref(), full)?;
                 let entry = ReadCacheEntry {
                     sha256: sha,
                     out: out.clone(),
                     lines: out.lines().count(),
+                    mtime_ns: statkey.map(|(m, _)| m).unwrap_or(0),
+                    size: raw.len() as u64,
                 };
                 {
                     let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -4355,7 +4779,7 @@ commands:\n\
   env-set FILE KEY VALUE [--hash=PREFIX] [--no-backup]\n\
   delete FILE [--no-backup] [--hash=PREFIX]\n\
   rename FROM TO [--hash=PREFIX]\n\
-  batch --ops FILE-or-dash [--no-diff] [--full]\n\
+  batch --ops FILE-or-dash [--no-diff] [--full] [--no-backup] [--no-fsync]\n\
   read FILE [--head=N | --tail=N | --lines=A-B] [--full]\n\
   grep PATTERN FILE... [-i] [--max=N] [--glob=PATTERN] [--full]\n\
   glob PATTERN... [--root=DIR]\n\
@@ -4666,7 +5090,7 @@ fn cmd_check(args: &[String]) -> i32 {
 }
 
 fn cmd_batch(args: &[String]) -> i32 {
-    let parsed = match parse_cli(args, &["ops", "mode"], &["dry-run", "no-diff", "full"], 1, 1) {
+    let parsed = match parse_cli(args, &["ops", "mode"], &["dry-run", "no-diff", "full", "no-backup", "no-fsync"], 1, 1) {
         Ok(p) => p,
         Err(e) => return cli_fail(&e),
     };
@@ -4694,7 +5118,7 @@ fn cmd_batch(args: &[String]) -> i32 {
         Ok(v) => v,
         Err(e) => return cli_fail(&format!("batch: invalid JSON payload: {e}")),
     };
-    match run_batch(&payload, parsed.get("mode"), parsed.has("dry-run"), parsed.has("no-diff"), parsed.has("full")) {
+    match run_batch(&payload, parsed.get("mode"), parsed.has("dry-run"), parsed.has("no-diff"), parsed.has("full"), parsed.has("no-backup"), parsed.has("no-fsync")) {
         Ok(diffs) => {
             print!("{diffs}");
             let _ = std::io::stdout().flush();

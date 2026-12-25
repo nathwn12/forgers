@@ -1,0 +1,159 @@
+{
+  "wrapper": "rust",
+  "tool": "strobe 0.44.1 (win32-x64) via bunx @hona/strobe@0.44.1, run --base/--head paired A/B, primary cpu.work, --pairs auto (one --pairs 20 retry for write)",
+  "before_exp6_margins": {
+    "read": -48.5,
+    "write": null,
+    "edit": null,
+    "note": "exp6 wave margins vs results/edit.py.before-pyopt (results/strobe-exp6/rust.json), percent of cpu.work, negative = head less work; exp6 write refused RunIncomplete (driver count assert failed on 50 extra .bak files from the batch defect) and exp6 edit refused Background, both at auto and at --pairs 20"
+  },
+  "timings_T1_T6_ms_medians": {
+    "method": "quiet sequential medians x15, one wrapper at a time, same session; T1 cold spawn+check on a small work file; T2 cold read --head=100 on big.txt (200000 lines); T3 batch24 (12 write + 12 replace, per-op backup:false sync:false, payload diff:false) cold spawn, per-op = total/24; T4 same with diff on; T5 serve one spawn, 24 replace requests (backup:false sync:false), per-op = loop wall/24; T6 serve one spawn, 24 read requests head=100 on 24 distinct files, per-op = loop wall/24. Direct timing spawns without CREATE_NO_WINDOW on both sides: probed on this host, CREATE_NO_WINDOW adds ~10.4ms per spawn (bare 4.87ms median without vs 15.25ms with), which would swamp T1; the strobe driver path keeps CREATE_NO_WINDOW on both sides per the host quirk. Loop0 rust-before T3/T4 used per-op backup:false/sync:false without CLI flags because the pre-fix batch parser rejected the --no-backup --no-fsync pair (rc2); from loop1 both flags are passed and honored, payload unchanged",
+    "old_cold_single_final": {
+      "T1": 72.46,
+      "T2": 91.6,
+      "T3": 5.42,
+      "T4": 5.43,
+      "T5": 4.85,
+      "T6": 3.94
+    },
+    "loop0_at_start_new": {
+      "T1": 6.48,
+      "T2": 16.49,
+      "T3": 2.07,
+      "T4": 2.1,
+      "T5": 1.74,
+      "T6": 0.86
+    },
+    "loop1": {
+      "T1": 6.54,
+      "T2": 5.25,
+      "T3": 2.06,
+      "T4": 2.05,
+      "T5": 1.71,
+      "T6": 0.92
+    },
+    "loop1_final_rerun": {
+      "T1": 6.2,
+      "T2": 5.31,
+      "T3": 2.03,
+      "T4": 2.02,
+      "T5": 1.72,
+      "T6": 0.92
+    },
+    "old_cold_single_first": {
+      "T1": 70.62,
+      "T2": 90.17,
+      "T3": 5.38,
+      "T4": 5.35,
+      "T5": 4.84,
+      "T6": 3.99
+    },
+    "startup_floor_bare_rust_noargs_ms": 5.1,
+    "diagnostics": {
+      "serve_ping_per_op_rust_final": 0.228,
+      "read_head_small_cold_rust_final": 5.26,
+      "create_no_window_spawn_penalty_ms": 10.4,
+      "serve_inloop_splits_ms_per_op_loop2": {
+        "ping": 0.03,
+        "read_miss_small_head100": 0.714,
+        "replace_nobackup_nosync": 1.512,
+        "replace_backup_nosync": 1.751,
+        "replace_nobackup_sync": 1.671,
+        "write_new_nobackup_nosync": 1.197,
+        "note": "spawn excluded (loop wall only), 24-op loops, median x15; backup adds ~0.24ms and sync ~0.16ms per op, paid only when requested"
+      }
+    }
+  },
+  "multiples_vs_old_cold": {
+    "T1": 11.69,
+    "T2": 17.25,
+    "T3": 2.67,
+    "T4": 2.69,
+    "T5": 2.82,
+    "T6": 4.28,
+    "note": "final rust medians divided into old-final medians measured in the same session; T1/T2 exceed the 10x challenge ceiling (spawn floor plus streaming); batch/serve multiples are capped by first-touch open/read and temp-write+rename host costs that every wrapper pays (see floors)"
+  },
+  "strobe": {
+    "read": {
+      "verdict": "less",
+      "verdict_kind": "better",
+      "margin_pct": -55.4,
+      "ci_pct": [
+        -55.8,
+        -55.2
+      ],
+      "confidence": 0.984375,
+      "pairs_kept": 8,
+      "metric": "cpu.work",
+      "base_cpu_ms": 148.459,
+      "head_cpu_ms": 66.368
+    },
+    "write": {
+      "verdict": "refused (Background): other work ran on the target's CPUs during head's blocks more than the other side's: a quarter core or more apart in 20 of 20 pairs (signed-rank p 0.000)",
+      "verdict_kind": "refused",
+      "margin_pct": null,
+      "ci_pct": null,
+      "confidence": null,
+      "pairs_kept": 0,
+      "pairs_attempted": 20,
+      "pairs_mode": "20 (one retry after --pairs auto refusal: 8 of 8 pairs, signed-rank p 0.008)",
+      "exit_code": 4,
+      "metric": "cpu.work",
+      "notes": "driver semantic asserts pass this wave (batch honors --no-backup and writes no .bak files; write count assert also ignores .pre-edit.bak), so the refusal is Background interference with the same shape as the go wave, replacing the exp6 RunIncomplete count-assert refusal caused by the batch defect; recorded as refused with no verdict fabricated"
+    },
+    "edit": {
+      "verdict": "less (warned)",
+      "verdict_kind": "better",
+      "margin_pct": -38.9,
+      "ci_pct": [
+        -39.6,
+        -38.3
+      ],
+      "confidence": 0.984375,
+      "pairs_kept": 8,
+      "metric": "cpu.work",
+      "base_cpu_ms": 207.547,
+      "head_cpu_ms": 127.08
+    },
+    "notes": [
+      "Harness: results/strobe-opt/bench_driver.py reused unchanged from the python wrapper run (write count assert ignores .pre-edit.bak; --no-fsync restored both sides).",
+      "Fixture: sibling strobe-opt-fixture generated by the python wrapper run (STROBE_FIXTURE_ROOT); mutating categories reset work50 from pristine50 every rep.",
+      "Host quirk stands: strobe commands launch the driver via pythonw and the driver spawns the wrapper CREATE_NO_WINDOW. Read and edit decided at 8 kept pairs with no retry; write refused at --pairs auto and on the single allowed --pairs 20 retry."
+    ]
+  },
+  "floors": {
+    "T1_cold_spawn_check": "Rust process creation measured 5.10ms bare (no-args invocation) of the 6.20ms median; the remainder is the check path (read/hash/sniff) on the small file; cold read --head=100 on the same small file measured 5.26ms, essentially the bare spawn floor",
+    "T2_cold_read_head": "startup floor plus an 8KB guard read and the first window bytes only (forward scan stops at the window end; tail seeks back in 64KB segments); T2 median 5.31ms vs small-file head read 5.26ms on a 200000-line file",
+    "T3_T4_batch_per_op": "one spawn amortized over 24 ops (~0.21ms/op) plus per-file first-touch open/read+decode and temp-write + close + rename-over (serve in-loop splits: write-new 1.197ms/op with no read, replace 1.512ms/op with read+decode, pipe floor 0.03ms/op); backup (+0.24ms) and fsync (+0.16ms) paid only when requested and honored when off; diff building skipped entirely when diff:false (T4-T3 delta ~-0.01ms, pre-existing want_diff gate verified)",
+    "T5_serve_replaces": "pipe round-trip floor 0.03ms/op in-loop (0.228ms/op including amortized spawn in the T-harness loop) plus the same first-touch read and atomic write as batch (1.512ms/op in-loop measured); stat-keyed stub cache does not apply (mutating ops)",
+    "T6_serve_reads_distinct_files": "spawn amortized plus pipe round-trip and per-request metadata + read + sha256 + windowed decode on cache-miss distinct files (0.714ms/op in-loop measured); the stat-keyed (mtime_ns,size) stub hit avoids re-read/re-hash only for identical re-reads in one session, which T6 by construction does not repeat; miss path still hashes the whole file because the UNCHANGED stub must name the file sha256"
+  },
+  "changes": [
+    "batch defect fix: cmd_batch accepts --no-backup/--no-fsync bool flags (previously rc2 'unknown flag --no-fsync' on the pair and CLI backup suppression ignored); run_batch ANDs them with per-op backup/sync at every write site (sequential and parallel) and with delete-action backup, matching the go wrapper; SPEC.md gained a plain-prose v6.2 note documenting the fix",
+    "core_read: streaming windowed read on the UTF-8 tier (8KB header guard first; head/lines forward line scan stops at the window end; tail seeks back in 64KB segments from EOF); UTF-16 tiers, invalid UTF-8 in the guard or in consumed lines, and whole-file reads fall back to the unchanged whole-file path; NUL in the guard keeps the binary refusal precedence",
+    "serve read miss path: windowed extraction from the already-read bytes (decode proportional to the window on the UTF-8 tier) instead of decoding the whole file",
+    "serve read cache: stat-keyed hit (mtime_ns,size) returns the UNCHANGED stub without re-reading or re-hashing; sha256 retained on the miss path for the stub; entries for a path (and both rename endpoints) invalidated after this process's own successful mutating ops",
+    "grep: literal fast path when the pattern has no regex metacharacters and matching is case-sensitive (substring search, no hand-engine parse or per-line match); metacharacter patterns and -i keep the existing engine path",
+    "validate_encodable: Latin-1-only check (UTF-8/UTF-16 cannot fail), dropping a full encode copy on every mutating op",
+    "apply_in_memory: dropped an unnecessary raw.clone() before the hash guard",
+    "decode_strict: single-allocation UTF-8 decode (from_utf8 + to_string instead of to_vec + from_utf8)"
+  ],
+  "loops": 2,
+  "loop_notes": [
+    "Loop 0 baseline (same session): rust-before T1 6.48 T2 16.49 T3 2.07 T4 2.10 T5 1.74 T6 0.86 vs old T1 70.62 T2 90.17 T3 5.38 T4 5.35 T5 4.84 T6 3.99; bare rust no-args floor 4.93ms; defect probe: batch with --no-backup --no-fsync rc2 'unknown flag --no-fsync', per-op backup:false alone already honored",
+    "Loop 1 applied all changes above: T2 16.49 -> 5.25 (streaming, at the small-file floor), T3 2.07 -> 2.06, T4 2.10 -> 2.05, T5 1.74 -> 1.71, T6 0.86 -> 0.92 (stat added, windowed decode saved; within noise), T1 at spawn floor",
+    "Loop 2 profiled the remainder (serve in-loop splits x15: ping 0.03, read-miss 0.714, replace 1.512, +backup 0.24, +sync 0.16, write-new 1.197 ms/op): remaining per-op cost is first-touch open/read plus temp-write+rename, matching the go wave's in-process stage costs on this host (replace total 1.50ms/op); no further code lever changes it, so loop 2 made no code change and the final rerun confirmed loop 1 numbers"
+  ],
+  "gates": {
+    "gauntlet_A1_A9_rust": "9/9 PASS via import-runner (results/gauntlet.py ACCURACY, rust contender only, cwd = repo root)",
+    "dash_probe_new_arrow": "replace FILE foo '->x' (no separator) rc0, content exactly '->x bar\\n'",
+    "dash_probe_trailing_unknown": "trailing '--coutn=1' rc2 naming --coutn (pre-existing parse_cli name split drops the =value), file byte-identical",
+    "glob_spot": "glob --root <tree> '**/*.txt' rc0, sorted ['a.txt', 'sub/c.txt']",
+    "regex_spot": "CLI regex and batch regex op round-trip 'item_42 and item_7' -> 'ITEM_42 and ITEM_7' rc0 both",
+    "write_path_probes": "backup content exact (standalone CLI and batch, incl. two-op batch backup = pre-batch bytes via orig_raw); batch --no-backup/--no-fsync pair rc0 with no .bak files and exact content, and no-flag batch still writes the exact .bak; batch delete honors --no-backup (no .bak) and keeps backup without it; symlink write-through lands on target with backup beside target and link preserved; dangling symlink refused rc2; hardlink write in-place (linked name sees new bytes, same inode); serve stub UNCHANGED on identical re-read, fresh content after own serve replace (explicit invalidation), same-size external change seen via stat key, full:true bypasses stub",
+    "read_equivalence_probes": "rust CLI read before-vs-after golden corpus identical (rc/stdout/stderr) on LF/CRLF/no-trailing-NL/empty/single-line/BOM/Latin-1/binary/UTF-16LE+BE/form-feed/long-line/5000-line/late-invalid/blank-line files x 21 head/tail/lines windows incl. 0 and open-ended bounds, plus serve read/stub/own-write/external-change sequences: 0 diffs. Exception by design (window-proportional rule, same accepted note as python/go waves): on a file larger than the 8KB guard whose invalid UTF-8 bytes sit only after the requested window, the streaming read returns the window decoded as UTF-8 where the old whole-file path fell to the Latin-1 tier; files within the guard keep exact old behavior (probed both sizes)",
+    "grep_spot": "literal pattern matches by substring (rc0), metacharacter pattern still matches via the regex engine (rc0)",
+    "cargo_build": "cargo build --release --target x86_64-pc-windows-gnu rc0; exe 839680 bytes; Cargo.toml/Cargo.lock untouched (serde + serde_json only, unchanged)"
+  }
+}

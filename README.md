@@ -99,6 +99,19 @@ Strobe paired A/B benchmarks for the v6 operations (2026-12-25, `cpu.work`, marg
 
 Evidence: [python.json](results/strobe-exp6/python.json), [go.json](results/strobe-exp6/go.json), [rust.json](results/strobe-exp6/rust.json), [blood.json](results/strobe-exp6/blood.json). Read/write/edit/regex-grep baselines are the pre-optimization Python build; regex-replace and glob baselines are the naive stdlib shims in `results/strobe-exp6/`. Refused categories carry no verdict, margin, or CI — strobe withdrew them after the allowed retry, so no winner is claimed there. Batch caveat: Rust's batch parser rejected the `--no-backup --no-fsync` pair, so the shared driver dropped `--no-fsync` on both sides for Rust (and Blood inherited the drop); Python/Go batch categories were measured with fsync off, Rust/Blood with fsync on, so cross-wrapper batch margins are not strictly comparable. Rust write is refused deterministically because Rust batch always writes `.pre-edit.bak` files and fails the driver's file-count assert. See [SPEC.md](SPEC.md#strobe-benchmarks-v6-ops).
 
+### Optimization wave (2026-12-25)
+
+Each wrapper was optimized in place (streaming windowed reads, stat-keyed serve cache, literal grep scan, and write-path trims) and measured against the old cold Python baseline in the same session. Multiples are final medians divided into old-final medians; higher is faster.
+
+| Wrapper | T1 cold `check` | T3 batch per-op | T5 serve replace per-op |
+| --- | ---: | ---: | ---: |
+| Python | 1.24× | 1.27× | 1.09× |
+| Go | 9.1× | 2.81× | 2.77× |
+| Rust | 11.69× | 2.67× | 2.82× |
+| Blood | 10.26× | 2.91× | 2.75× |
+
+The remaining time is named physical floors, not wrapper overhead: T1 is process creation plus runtime/interpreter startup; T3 is one spawn amortized over the batch plus each file's first-touch open/read and the temp-write/close/rename of the atomic write; T5 adds the serve pipe round-trip to that same first-touch read and atomic write. Serve cache-miss reads still hash the whole file by design, because the UNCHANGED stub must name its sha256. Strobe paired A/B margins and the per-wrapper floor breakdowns are in [python.json](results/strobe-opt/python.json), [go.json](results/strobe-opt/go.json), [rust.json](results/strobe-opt/rust.json), and [blood.json](results/strobe-opt/blood.json); refused strobe write categories for Go and Rust carry no verdict there.
+
 ## Layout
 
 ```

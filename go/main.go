@@ -1323,7 +1323,11 @@ func fileLinkCount(path string) (uint32, bool) {
 	return info.NumberOfLinks, true
 }
 
-func writeAtomicEnc(path, text string, backup, sync bool, enc fileEnc) *xerr {
+func writeAtomicEnc(path, text string, backup, sync bool, enc fileEnc, origRawOpt ...[]byte) *xerr {
+	var origRaw []byte
+	if len(origRawOpt) > 0 {
+		origRaw = origRawOpt[0]
+	}
 	body := text
 	if strings.HasPrefix(body, "\ufeff") {
 		body = body[len("\ufeff"):]
@@ -1354,11 +1358,17 @@ func writeAtomicEnc(path, text string, backup, sync bool, enc fileEnc) *xerr {
 		targetAbs, _ = filepath.Abs(targetAbs)
 	}
 	dir := filepath.Dir(targetAbs)
-	if err := os.MkdirAll(dir, 0777); err != nil {
-		return osify(path, err)
+	if _, serr := os.Stat(dir); serr != nil {
+		if err := os.MkdirAll(dir, 0777); err != nil {
+			return osify(path, err)
+		}
 	}
 	if backup {
-		if _, serr := os.Stat(writePath); serr == nil {
+		if origRaw != nil {
+			if werr := os.WriteFile(writePath+".pre-edit.bak", origRaw, 0666); werr != nil {
+				return osify(writePath+".pre-edit.bak", werr)
+			}
+		} else if _, serr := os.Stat(writePath); serr == nil {
 			orig, rerr := os.ReadFile(writePath)
 			if rerr != nil {
 				return osify(path, rerr)
@@ -1368,27 +1378,25 @@ func writeAtomicEnc(path, text string, backup, sync bool, enc fileEnc) *xerr {
 			}
 		}
 	}
-	if st, serr := os.Stat(writePath); serr == nil && st.Mode().IsRegular() {
-		if nlink, ok := fileLinkCount(writePath); ok && nlink > 1 {
-			fh, oerr := os.OpenFile(writePath, os.O_WRONLY|os.O_TRUNC, 0666)
-			if oerr != nil {
-				return osify(path, oerr)
-			}
-			if _, werr := fh.Write(data); werr != nil {
-				fh.Close()
-				return osify(path, werr)
-			}
-			if sync {
-				if serr2 := fh.Sync(); serr2 != nil {
-					fh.Close()
-					return osify(path, serr2)
-				}
-			}
-			if cerr := fh.Close(); cerr != nil {
-				return osify(path, cerr)
-			}
-			return nil
+	if nlink, ok := fileLinkCount(writePath); ok && nlink > 1 {
+		fh, oerr := os.OpenFile(writePath, os.O_WRONLY|os.O_TRUNC, 0666)
+		if oerr != nil {
+			return osify(path, oerr)
 		}
+		if _, werr := fh.Write(data); werr != nil {
+			fh.Close()
+			return osify(path, werr)
+		}
+		if sync {
+			if serr2 := fh.Sync(); serr2 != nil {
+				fh.Close()
+				return osify(path, serr2)
+			}
+		}
+		if cerr := fh.Close(); cerr != nil {
+			return osify(path, cerr)
+		}
+		return nil
 	}
 	tmp, err := os.CreateTemp(dir, ".edit-*.tmp")
 	if err != nil {
@@ -1760,6 +1768,23 @@ func cliGuard(path string, cands []string, expect string) (string, bool) {
 		path, expect, first12(cands)), true
 }
 
+// guardCoreE is guardCore with lazy candidate hashing: no sha256 is computed
+// when no hash guard was requested.
+func guardCoreE(path string, raw []byte, current string, enc fileEnc, expect interface{}) *xerr {
+	if !pyTruthy(expect) {
+		return nil
+	}
+	return guardCore(path, candHexes(raw, current, enc), expect)
+}
+
+// cliGuardE is cliGuard with lazy candidate hashing (see guardCoreE).
+func cliGuardE(path string, raw []byte, current string, enc fileEnc, expect string) (string, bool) {
+	if expect == "" {
+		return "", false
+	}
+	return cliGuard(path, candHexes(raw, current, enc), expect)
+}
+
 // ---- Core replace / json-set ----
 
 func applyReplace(text, old, new, kind string, n int64, nl string) (string, int, *xerr) {
@@ -1817,11 +1842,33 @@ func regexUnsupportedConstruct(pattern string) string {
 
 // compileRegexRE compiles pattern for RE2, refusing unsupported constructs
 // with an "unsupported regex construct: NAME" error.
+var regexCacheMu sync.Mutex
+var regexCache = map[string]*regexp.Regexp{}
+
+// compileRegexCached compiles with a small bounded cache; patterns repeat
+// across batch/serve ops and RE2 compilation dominates tiny regex ops.
+func compileRegexCached(pattern string) (*regexp.Regexp, error) {
+	regexCacheMu.Lock()
+	defer regexCacheMu.Unlock()
+	if rx, ok := regexCache[pattern]; ok {
+		return rx, nil
+	}
+	rx, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+	if len(regexCache) >= 128 {
+		regexCache = map[string]*regexp.Regexp{}
+	}
+	regexCache[pattern] = rx
+	return rx, nil
+}
+
 func compileRegexRE(pattern string) (*regexp.Regexp, *xerr) {
 	if name := regexUnsupportedConstruct(pattern); name != "" {
 		return nil, opErr("unsupported regex construct: " + name)
 	}
-	rx, err := regexp.Compile(pattern)
+	rx, err := compileRegexCached(pattern)
 	if err != nil {
 		msg := strings.TrimPrefix(err.Error(), "error parsing regexp: ")
 		return nil, opErr("unsupported regex construct: " + msg)
@@ -3200,6 +3247,9 @@ func truncRunes(s string, n int) string {
 }
 
 func elideLine(s string) string {
+	if len(s) <= 200 {
+		return s
+	}
 	r := []rune(s)
 	if len(r) <= 200 {
 		return s
@@ -3210,6 +3260,9 @@ func elideLine(s string) string {
 // ---- Core read / grep / hash / check ----
 
 func coreRead(path string, headV, tailV, linesV interface{}, full bool) (string, *xerr) {
+	if out, handled := streamCoreRead(path, headV, tailV, linesV, full); handled {
+		return out, nil
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return "", osify(path, err)
@@ -3219,6 +3272,263 @@ func coreRead(path string, headV, tailV, linesV interface{}, full bool) (string,
 		return "", derr
 	}
 	return sliceReadText(text, headV, tailV, linesV, full)
+}
+
+// ---- Streaming windowed read (UTF-8 tier only) ----
+//
+// Windowed reads (head / positive lines range / tail) stream or seek so cost
+// is proportional to the window, not the file. Any file outside the plain
+// UTF-8 tier (UTF-16, Latin-1, binary) or with invalid UTF-8 inside the
+// consumed bytes falls back to the whole-file path above, which reproduces
+// the exact decoding tiers and errors. Invalid bytes located only after the
+// requested window are not consumed (window-proportional cost).
+
+type streamLineScanner struct {
+	r         *bufio.Reader
+	invalid   bool
+	exhausted bool
+}
+
+// next returns the next line without its boundary, with the same boundary
+// set as splitlinesPy. ok is false at end of input.
+func (s *streamLineScanner) next() (string, bool) {
+	if s.exhausted {
+		return "", false
+	}
+	var buf []byte
+	for {
+		b, err := s.r.ReadByte()
+		if err != nil {
+			s.exhausted = true
+			if len(buf) == 0 {
+				return "", false
+			}
+			return string(buf), true
+		}
+		if b < 0x80 {
+			switch b {
+			case '\n', '\v', '\f', 0x1c, 0x1d, 0x1e:
+				return string(buf), true
+			case '\r':
+				if nb, e2 := s.r.ReadByte(); e2 == nil && nb != '\n' {
+					s.r.UnreadByte()
+				}
+				return string(buf), true
+			default:
+				buf = append(buf, b)
+			}
+			continue
+		}
+		s.r.UnreadByte()
+		rn, size, rerr := s.r.ReadRune()
+		if rerr != nil {
+			s.exhausted = true
+			if len(buf) == 0 {
+				return "", false
+			}
+			return string(buf), true
+		}
+		if rn == utf8.RuneError && size == 1 {
+			s.invalid = true
+			return "", false
+		}
+		if rn == 0x85 || rn == 0x2028 || rn == 0x2029 {
+			return string(buf), true
+		}
+		var tmp [utf8.UTFMax]byte
+		m := utf8.EncodeRune(tmp[:], rn)
+		buf = append(buf, tmp[:m]...)
+	}
+}
+
+// streamHeaderOK reads the 8KB guard/sniff header and reports the BOM strip
+// length when the file is plain UTF-8 tier with no NUL in the header.
+// ok=false means the caller must fall back to the whole-file path.
+func streamHeaderOK(f *os.File) (int64, bool) {
+	hdr := make([]byte, 8192)
+	n, _ := io.ReadFull(f, hdr)
+	hdr = hdr[:n]
+	if bytes.HasPrefix(hdr, utf16LEBOM) || bytes.HasPrefix(hdr, utf16BEBOM) {
+		return 0, false
+	}
+	if bytes.IndexByte(hdr, 0) >= 0 {
+		return 0, false
+	}
+	var strip int64
+	body := hdr
+	if bytes.HasPrefix(hdr, bomBytes) {
+		body = hdr[len(bomBytes):]
+		strip = int64(len(bomBytes))
+	}
+	if !utf8.Valid(body) {
+		return 0, false
+	}
+	return strip, true
+}
+
+// streamLinesWindow parses a positive, fully-bounded lines window (1-based
+// inclusive). ok=false means fall back (unbounded/negative/exotic forms).
+func streamLinesWindow(linesV interface{}) (int64, int64, bool) {
+	if s, ok := linesV.(string); ok {
+		idx := strings.Index(s, "-")
+		if idx < 0 {
+			return 0, 0, false
+		}
+		aStr, bStr := s[:idx], s[idx+1:]
+		if strings.TrimSpace(bStr) == "" {
+			return 0, 0, false
+		}
+		start := int64(1)
+		if strings.TrimSpace(aStr) != "" {
+			cs, ok := pyParseInt(aStr)
+			if !ok {
+				return 0, 0, false
+			}
+			start = clampParseInt64(cs)
+			if start < 1 {
+				start = 1
+			}
+		}
+		cs, ok := pyParseInt(bStr)
+		if !ok {
+			return 0, 0, false
+		}
+		end := clampParseInt64(cs)
+		if end < 0 {
+			return 0, 0, false
+		}
+		return start, end, true
+	}
+	if arr, ok := linesV.(JArr); ok && len(arr) >= 2 && arr[0] != nil && arr[1] != nil {
+		av, err := pyIntValue(arr[0])
+		if err != nil {
+			return 0, 0, false
+		}
+		bv, err := pyIntValue(arr[1])
+		if err != nil {
+			return 0, 0, false
+		}
+		if av < 1 || bv < 0 {
+			return 0, 0, false
+		}
+		return av, bv, true
+	}
+	return 0, 0, false
+}
+
+func streamTail(f *os.File, strip int64, n int64, full bool) (string, bool) {
+	fi, err := f.Stat()
+	if err != nil {
+		return "", false
+	}
+	size := fi.Size()
+	if size == 0 {
+		return "", true
+	}
+	var segStart int64
+	var ls []string
+	for {
+		segStart -= 65536
+		if segStart < 0 {
+			segStart = 0
+		}
+		seg := make([]byte, size-segStart)
+		if _, rerr := f.ReadAt(seg, segStart); rerr != nil {
+			return "", false
+		}
+		body := seg
+		if segStart == 0 && strip > 0 {
+			body = seg[strip:]
+		}
+		if !utf8.Valid(body) {
+			return "", false
+		}
+		ls = splitlinesPy(string(body))
+		if segStart == 0 || int64(len(ls)) > n+1 {
+			break
+		}
+	}
+	if segStart > 0 {
+		ls = ls[1:]
+	}
+	if int64(len(ls)) > n {
+		ls = ls[int64(len(ls))-n:]
+	}
+	if len(ls) == 0 {
+		return "", true
+	}
+	if !full {
+		for i := range ls {
+			ls[i] = elideLine(ls[i])
+		}
+	}
+	return strings.Join(ls, "\n") + "\n", true
+}
+
+func streamCoreRead(path string, headV, tailV, linesV interface{}, full bool) (string, bool) {
+	var start1, end1 int64
+	tailMode := false
+	var tailN int64
+	if pyTruthy(linesV) {
+		s, e, ok := streamLinesWindow(linesV)
+		if !ok {
+			return "", false
+		}
+		start1, end1 = s, e
+	} else if headV != nil {
+		h, herr := pyIntValue(headV)
+		if herr != nil || h < 0 {
+			return "", false
+		}
+		start1, end1 = 1, h
+	} else if tailV != nil {
+		n, terr := pyIntValue(tailV)
+		if terr != nil || n <= 0 {
+			return "", false
+		}
+		tailMode = true
+		tailN = n
+	} else {
+		return "", false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	strip, ok := streamHeaderOK(f)
+	if !ok {
+		return "", false
+	}
+	if tailMode {
+		return streamTail(f, strip, tailN, full)
+	}
+	if _, serr := f.Seek(strip, io.SeekStart); serr != nil {
+		return "", false
+	}
+	sc := &streamLineScanner{r: bufio.NewReaderSize(f, 32768)}
+	var out []string
+	for idx := int64(1); idx <= end1; idx++ {
+		line, has := sc.next()
+		if sc.invalid {
+			return "", false
+		}
+		if !has {
+			break
+		}
+		if idx >= start1 {
+			out = append(out, line)
+		}
+	}
+	if len(out) == 0 {
+		return "", true
+	}
+	if !full {
+		for i := range out {
+			out[i] = elideLine(out[i])
+		}
+	}
+	return strings.Join(out, "\n") + "\n", true
 }
 
 func sliceReadText(text string, headV, tailV, linesV interface{}, full bool) (string, *xerr) {
@@ -3428,9 +3738,10 @@ func walkFilesRel(base string) []walkPair {
 			}
 			return nil
 		}
-		st, serr := os.Stat(path)
-		if serr != nil || st.IsDir() {
-			return nil
+		if d.Type()&fs.ModeSymlink != 0 {
+			if st, serr := os.Stat(path); serr != nil || st.IsDir() {
+				return nil
+			}
 		}
 		rel, rerr := filepath.Rel(base, path)
 		if rerr != nil {
@@ -3618,9 +3929,14 @@ func coreGrep(pattern string, files []string, ignoreCase bool, maxMatches int64,
 	if ignoreCase {
 		pat = "(?i)" + pat
 	}
-	rx, err := regexp.Compile(pat)
-	if err != nil {
-		return "", 0, nil, false, grepCompileError(pattern, err)
+	literal := !ignoreCase && !strings.ContainsAny(pattern, "\\.+*?()|[]{}^$")
+	var rx *regexp.Regexp
+	if !literal {
+		var err error
+		rx, err = compileRegexCached(pat)
+		if err != nil {
+			return "", 0, nil, false, grepCompileError(pattern, err)
+		}
 	}
 	files = expandGrepPaths(files, globPat)
 	var outLines []string
@@ -3654,7 +3970,11 @@ func coreGrep(pattern string, files []string, ignoreCase bool, maxMatches int64,
 		}
 		ls := splitlinesPy(text)
 		for i, line := range ls {
-			if !rx.MatchString(line) {
+			if literal {
+				if !strings.Contains(line, pattern) {
+					continue
+				}
+			} else if !rx.MatchString(line) {
 				continue
 			}
 			if maxMatches > 0 && int64(len(outLines)) >= maxMatches {
@@ -4120,20 +4440,22 @@ func coreFileOp(op *JObj) (string, *xerr) {
 			return "", ferr
 		}
 		enc := encUTF8
+		var origRaw []byte
 		if _, serr := os.Stat(path); serr == nil {
 			origText, raw, fenc, rerr := readTextEnc(path)
 			if rerr != nil {
 				return "", rerr
 			}
 			enc = fenc
-			if gerr := guardCore(path, candHexes(raw, origText, enc), expect); gerr != nil {
+			origRaw = raw
+			if gerr := guardCoreE(path, raw, origText, enc, expect); gerr != nil {
 				return "", gerr
 			}
 		}
 		if jerr := checkJSON(path, text); jerr != nil {
 			return "", jerr
 		}
-		if werr := writeAtomicEnc(path, text, backupv, syncv, enc); werr != nil {
+		if werr := writeAtomicEnc(path, text, backupv, syncv, enc, origRaw); werr != nil {
 			return "", werr
 		}
 		return fmt.Sprintf("written %s (%d bytes)", path, len(text)), nil
@@ -4142,7 +4464,7 @@ func coreFileOp(op *JObj) (string, *xerr) {
 	if rerr != nil {
 		return "", rerr
 	}
-	if gerr := guardCore(path, candHexes(raw, text, enc), expect); gerr != nil {
+	if gerr := guardCoreE(path, raw, text, enc, expect); gerr != nil {
 		return "", gerr
 	}
 	nl := dominantNL(text)
@@ -4156,7 +4478,7 @@ func coreFileOp(op *JObj) (string, *xerr) {
 		if jerr := checkJSON(path, newText); jerr != nil {
 			return "", jerr
 		}
-		if werr := writeAtomicEnc(path, newText, backupv, syncv, enc); werr != nil {
+		if werr := writeAtomicEnc(path, newText, backupv, syncv, enc, raw); werr != nil {
 			return "", werr
 		}
 		return fmt.Sprintf("appended %s", path), nil
@@ -4192,7 +4514,7 @@ func coreFileOp(op *JObj) (string, *xerr) {
 		if jerr := checkJSON(path, newText); jerr != nil {
 			return "", jerr
 		}
-		if werr := writeAtomicEnc(path, newText, backupv, syncv, enc); werr != nil {
+		if werr := writeAtomicEnc(path, newText, backupv, syncv, enc, raw); werr != nil {
 			return "", werr
 		}
 		return fmt.Sprintf("%d replacement(s) in %s", found, path), nil
@@ -4247,7 +4569,7 @@ func coreFileOp(op *JObj) (string, *xerr) {
 		if dryRun {
 			return unifiedDiff(text, newText, path, false, nl), nil
 		}
-		if werr := writeAtomicEnc(path, newText, backupv, syncv, enc); werr != nil {
+		if werr := writeAtomicEnc(path, newText, backupv, syncv, enc, raw); werr != nil {
 			return "", werr
 		}
 		return fmt.Sprintf("%d replacement(s) in %s", found, path), nil
@@ -4268,7 +4590,7 @@ func coreFileOp(op *JObj) (string, *xerr) {
 		if jerr := checkJSON(path, newText); jerr != nil {
 			return "", jerr
 		}
-		if werr := writeAtomicEnc(path, newText, backupv, syncv, enc); werr != nil {
+		if werr := writeAtomicEnc(path, newText, backupv, syncv, enc, raw); werr != nil {
 			return "", werr
 		}
 		return fmt.Sprintf("set %s in %s", pyStr(keyV), path), nil
@@ -4289,7 +4611,7 @@ func coreFileOp(op *JObj) (string, *xerr) {
 		if jerr := checkJSON(path, newText); jerr != nil {
 			return "", jerr
 		}
-		if werr := writeAtomicEnc(path, newText, backupv, syncv, enc); werr != nil {
+		if werr := writeAtomicEnc(path, newText, backupv, syncv, enc, raw); werr != nil {
 			return "", werr
 		}
 		return fmt.Sprintf("set %s in %s", pyStr(keyV), path), nil
@@ -4310,7 +4632,7 @@ func coreFileOp(op *JObj) (string, *xerr) {
 		if jerr := checkJSON(path, newText); jerr != nil {
 			return "", jerr
 		}
-		if werr := writeAtomicEnc(path, newText, backupv, syncv, enc); werr != nil {
+		if werr := writeAtomicEnc(path, newText, backupv, syncv, enc, raw); werr != nil {
 			return "", werr
 		}
 		return fmt.Sprintf("set %s in %s", pyStr(keyV), path), nil
@@ -4321,9 +4643,11 @@ func coreFileOp(op *JObj) (string, *xerr) {
 // ---- execute_op (serve/exec dispatch) ----
 
 type readStubEntry struct {
-	sha   string
-	out   string
-	lines int
+	sha     string
+	out     string
+	lines   int
+	mtimeNs int64
+	size    int64
 }
 
 type readStubCache struct {
@@ -4361,6 +4685,21 @@ func (c *readStubCache) put(key string, e readStubEntry) {
 		c.order = c.order[1:]
 		delete(c.entries, old)
 	}
+}
+
+func (c *readStubCache) invalidateFile(file string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	prefix := file + "\x00"
+	keep := c.order[:0]
+	for _, k := range c.order {
+		if strings.HasPrefix(k, prefix) {
+			delete(c.entries, k)
+		} else {
+			keep = append(keep, k)
+		}
+	}
+	c.order = keep
 }
 
 func stubKeyPart(v interface{}, present bool) string {
@@ -4443,7 +4782,23 @@ func executeOpCached(opV interface{}, stub *readStubCache) (string, *xerr) {
 		}
 		return strings.Join(coreGlob(pats, root), "\n"), nil
 	case "replace", "json-set", "write", "append", "toml-set", "env-set", "delete", "rename", "regex":
-		return coreFileOp(obj)
+		out, ferr := coreFileOp(obj)
+		if ferr == nil && stub != nil {
+			if p, perr := reqFileField(obj); perr == nil {
+				stub.invalidateFile(p)
+				if kind == "rename" {
+					for _, destField := range []string{"to", "dest", "target"} {
+						if tv, has := obj.Get(destField); has {
+							if ts, tok := tv.(string); tok {
+								stub.invalidateFile(ts)
+							}
+							break
+						}
+					}
+				}
+			}
+		}
+		return out, ferr
 	case "read":
 		file, ferr := reqFileField(obj)
 		if ferr != nil {
@@ -4460,6 +4815,15 @@ func executeOpCached(opV interface{}, stub *readStubCache) (string, *xerr) {
 			return coreRead(file, headV, tailV, linesV, full)
 		}
 		key := file + "\x00" + stubKeyPart(headV, hasHead) + "\x00" + stubKeyPart(tailV, hasTail) + "\x00" + stubKeyPart(linesV, hasLines) + "\x00" + stubKeyPart(full, true)
+		var mtimeNs, sizeStat int64
+		if fi, serr := os.Stat(file); serr == nil {
+			mtimeNs, sizeStat = fi.ModTime().UnixNano(), fi.Size()
+			if !full {
+				if e, ok := stub.get(key); ok && e.sha != "" && e.mtimeNs == mtimeNs && e.size == sizeStat {
+					return fmt.Sprintf("UNCHANGED sha256:%s bytes:%d lines:%d", e.sha[:12], e.size, e.lines), nil
+				}
+			}
+		}
 		raw, rerr := os.ReadFile(file)
 		if rerr != nil {
 			return "", osify(file, rerr)
@@ -4478,7 +4842,7 @@ func executeOpCached(opV interface{}, stub *readStubCache) (string, *xerr) {
 		if serr != nil {
 			return "", serr
 		}
-		stub.put(key, readStubEntry{sha: sha, out: out, lines: len(splitlinesPy(text))})
+		stub.put(key, readStubEntry{sha: sha, out: out, lines: len(splitlinesPy(text)), mtimeNs: mtimeNs, size: sizeStat})
 		return out, nil
 	case "grep":
 		patV, hasPat := obj.Get("pattern")
@@ -5367,7 +5731,11 @@ func runBatch(payload interface{}, cliDryRun, cliNoBackup, cliNoFsync, cliDiff, 
 		return 0
 	}
 	writeOne := func(f *batchFile) *xerr {
-		return writeAtomicEnc(f.display, f.cur, f.backup && !cliNoBackup, f.sync && !cliNoFsync, f.enc)
+		var orig []byte
+		if f.exists {
+			orig = f.origRaw
+		}
+		return writeAtomicEnc(f.display, f.cur, f.backup && !cliNoBackup, f.sync && !cliNoFsync, f.enc, orig)
 	}
 	var normal []*batchFile
 	for _, key := range bc.order {
@@ -5732,7 +6100,7 @@ func opWriteCLI(file string, p *parsedArgs) int {
 			return cliMainCatch(rerr)
 		}
 		enc = fenc
-		if msg, bad := cliGuard(file, candHexes(raw, origText, enc), p.expectHash()); bad {
+		if msg, bad := cliGuardE(file, raw, origText, enc, p.expectHash()); bad {
 			return fail(msg)
 		}
 	}
@@ -5751,7 +6119,7 @@ func opAppendCLI(file string, p *parsedArgs) int {
 	if rerr != nil {
 		return cliMainCatch(rerr)
 	}
-	if msg, bad := cliGuard(file, candHexes(raw, text, enc), p.expectHash()); bad {
+	if msg, bad := cliGuardE(file, raw, text, enc, p.expectHash()); bad {
 		return fail(msg)
 	}
 	frag, have, serr := cliSourceText(p)
@@ -5778,7 +6146,7 @@ func opReplaceCLI(file string, p *parsedArgs, posOld string, hasPosOld bool, pos
 	if rerr != nil {
 		return cliMainCatch(rerr)
 	}
-	if msg, bad := cliGuard(file, candHexes(raw, text, enc), p.expectHash()); bad {
+	if msg, bad := cliGuardE(file, raw, text, enc, p.expectHash()); bad {
 		return fail(msg)
 	}
 	nl := dominantNL(text)
@@ -5843,7 +6211,7 @@ func opRegexCLI(file string, p *parsedArgs) int {
 	if rerr != nil {
 		return cliMainCatch(rerr)
 	}
-	if msg, bad := cliGuard(file, candHexes(raw, text, enc), p.expectHash()); bad {
+	if msg, bad := cliGuardE(file, raw, text, enc, p.expectHash()); bad {
 		return fail(msg)
 	}
 	patS, havePat := "", false
@@ -5908,7 +6276,7 @@ func opSetCLI(file, key, value, typeName string, p *parsedArgs) int {
 	if rerr != nil {
 		return cliMainCatch(rerr)
 	}
-	if msg, bad := cliGuard(file, candHexes(raw, text, enc), p.expectHash()); bad {
+	if msg, bad := cliGuardE(file, raw, text, enc, p.expectHash()); bad {
 		return fail(msg)
 	}
 	out, aerr := applyJSONSet(text, key, value, typeName)
@@ -5934,7 +6302,7 @@ func opTomlEnvCLI(file, key, value, typeName string, p *parsedArgs, apply func(s
 	if rerr != nil {
 		return cliMainCatch(rerr)
 	}
-	if msg, bad := cliGuard(file, candHexes(raw, text, enc), p.expectHash()); bad {
+	if msg, bad := cliGuardE(file, raw, text, enc, p.expectHash()); bad {
 		return fail(msg)
 	}
 	out, aerr := apply(text, key, value, typeName)

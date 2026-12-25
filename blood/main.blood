@@ -275,6 +275,8 @@ fn first_chars(s: str, k: u64) -> str {
 }
 
 fn elide_line(line: str) -> str {
+    let b: [u8] = line
+    if b.len() <= 200u64 { return line.clone() }
     let n: u64 = char_count(line)
     if n <= 200u64 { return line.clone() }
     let head: str = first_chars(line, 200u64)
@@ -2607,6 +2609,247 @@ fn parse_lines_spec(spec: str, total: u64) -> (u64, u64) fails { Oops } {
     let s0: u64 = if start1 - 1u64 < total { start1 - 1u64 } else { total }
     let e0: u64 = if endv < total { endv } else { total }
     if e0 < s0 { (s0, s0) } else { (s0, e0) }
+}
+
+// ---- streaming windowed read (CLI read fast path) ----
+// Mirrors the other wrappers: an 8KB header guard first, then forward scan
+// stops at the window end (head/lines) or backward segments from EOF (tail).
+// Any doubt (UTF-16 tier, NUL or invalid UTF-8 in the guard, a bad lines
+// spec, any I/O error) returns .None and the caller falls back to the
+// unchanged whole-file core_read, which reproduces the exact old errors.
+
+fn stream_guard_ok(fd: std.os.Fd, size: u64) -> (bool, u64) needs { std.sys.Fs } {
+    let glen: u64 = if size < 8192u64 { size } else { 8192u64 }
+    let gb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = match (try std.sys.Fs.read_at(fd, 0u64, glen, mut gb)) {
+        .Ok(c) => c,
+        .Err(_) => return (false, 0u64),
+    }
+    let b: [u8] = gb.view_of()
+    if n >= 2u64 && ((b[0u64] == 255u8 && b[1u64] == 254u8) || (b[0u64] == 254u8 && b[1u64] == 255u8)) {
+        return (false, 0u64)
+    }
+    let start0: u64 = if n >= 3u64 && b[0u64] == 239u8 && b[1u64] == 187u8 && b[2u64] == 191u8 { 3u64 } else { 0u64 }
+    let i: u64 = start0
+    while i < n {
+        if b[i] == 0u8 { return (false, 0u64) }
+        i += 1u64
+    }
+    match (try std.text.from_utf8_slice(b[start0..n])) {
+        .Ok(_) => (true, start0),
+        .Err(_) => (false, 0u64),
+    }
+}
+
+fn stream_fwd_window(op: Op) -> (bool, u64, u64, bool) {
+    // (ok, w0, w1, bounded): 0-based half-open line window, mirroring
+    // parse_lines_spec clamping without needing the total line count.
+    if op.has_head {
+        let h: u64 = if op.head <= 0i64 { 0u64 } else { op.head.to_u64() }
+        return (true, 0u64, h, true)
+    }
+    if op.has_lines {
+        let specb: [u8] = op.lines
+        let at: u64 = std.bytes.find_byte(specb, 0u64, specb.len(), 45u8)
+        let left: str = if at < specb.len() { op.lines[0..at].clone() } else { op.lines.clone() }
+        let right: str = if at < specb.len() { op.lines[at + 1u64..specb.len()].clone() } else { "".clone() }
+        let lt: str = trim_owned(left)
+        let rt: str = trim_owned(right)
+        let a1: u64 = if lt.len() == 0u64 {
+            1u64
+        } else {
+            match parse_i64_loose(lt) {
+                .Some(nv) => if nv < 1i64 { 1u64 } else { nv.to_u64() },
+                .None => return (false, 0u64, 0u64, false),
+            }
+        }
+        if rt.len() == 0u64 { return (true, a1 - 1u64, 0u64, false) }
+        let bv: i64 = match parse_i64_loose(rt) {
+            .Some(nv) => nv,
+            .None => return (false, 0u64, 0u64, false),
+        }
+        let b1: u64 = if bv < 0i64 { 0u64 } else { bv.to_u64() }
+        return (true, a1 - 1u64, b1, true)
+    }
+    (false, 0u64, 0u64, false)
+}
+
+fn stream_fwd_inner(fd: std.os.Fd, size: u64, start0: u64, w0: u64, w1: u64, bounded: bool, full: bool) -> Option<str> needs { std.sys.Fs } {
+    let acc: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pos: u64 = start0
+    let base: u64 = 0u64
+    let idx: u64 = 0u64
+    let out: str = ""
+    let eof: bool = false
+    loop {
+        let progress: bool = true
+        while progress {
+            progress = false
+            let av: [u8] = acc.view_of()
+            let alen: u64 = av.len()
+            if base < alen {
+                let npos: u64 = std.bytes.find_byte(av, base, alen, 10u8)
+                let rpos: u64 = std.bytes.find_byte(av, base, alen, 13u8)
+                let has_n: bool = npos < alen
+                let has_r: bool = rpos < alen
+                if has_n || has_r {
+                    let brk: u64 = if has_n && has_r {
+                        if npos < rpos { npos } else { rpos }
+                    } else if has_n {
+                        npos
+                    } else {
+                        rpos
+                    }
+                    let is_cr: bool = av[brk] == 13u8
+                    if !(is_cr && brk + 1u64 == alen && !eof) {
+                        let blen: u64 = if is_cr && brk + 1u64 < alen && av[brk + 1u64] == 10u8 { 2u64 } else { 1u64 }
+                        if idx >= w0 && (!bounded || idx < w1) {
+                            let line: str = match (try std.text.from_utf8_slice(av[base..brk])) {
+                                .Ok(t) => t,
+                                .Err(_) => return .None,
+                            }
+                            if full { out.push(line) } else { out.push(elide_line(line)) }
+                            out.push("\n")
+                        }
+                        idx += 1u64
+                        base = brk + blen
+                        progress = true
+                        if bounded && idx >= w1 { return .Some(out) }
+                    }
+                }
+            }
+        }
+        if eof {
+            let av2: [u8] = acc.view_of()
+            if base < av2.len() {
+                if idx >= w0 && (!bounded || idx < w1) {
+                    let line2: str = match (try std.text.from_utf8_slice(av2[base..av2.len()])) {
+                        .Ok(t) => t,
+                        .Err(_) => return .None,
+                    }
+                    if full { out.push(line2) } else { out.push(elide_line(line2)) }
+                    out.push("\n")
+                }
+            }
+            return .Some(out)
+        } else if pos >= size {
+            eof = true
+        } else {
+            if base > 131072u64 {
+                acc.consume(base)
+                base = 0u64
+            }
+            let want: u64 = if size - pos < 65536u64 { size - pos } else { 65536u64 }
+            let got: u64 = match (try std.sys.Fs.read_at(fd, pos, want, mut acc)) {
+                .Ok(g) => g,
+                .Err(_) => return .None,
+            }
+            if got == 0u64 { eof = true } else { pos += got }
+        }
+    }
+}
+
+fn stream_tail_inner(fd: std.os.Fd, size: u64, start0: u64, want_lines: u64, full: bool) -> Option<str> needs { std.sys.Fs } {
+    if want_lines == 0u64 { return .Some("".clone()) }
+    let chunks: Vec<Vec<u8>> = Vec.new()
+    let total_breaks: u64 = 0u64
+    let later_first: Option<u8> = .None
+    let end: u64 = size
+    let first_start: u64 = 0u64
+    loop {
+        let seg: u64 = 65536u64
+        let start: u64 = if end > seg { end - seg } else { 0u64 }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let got: u64 = match (try std.sys.Fs.read_at(fd, start, end - start, mut buf)) {
+            .Ok(g) => g,
+            .Err(_) => return .None,
+        }
+        if got != end - start { return .None }
+        let segv: Vec<u8> = buf.into_vec()
+        let sv: [u8] = segv
+        let slen: u64 = sv.len()
+        let brk: u64 = 0u64
+        let i: u64 = 0u64
+        while i < slen {
+            let c: u8 = sv[i]
+            if c == 10u8 {
+                brk += 1u64
+            } else if c == 13u8 {
+                if i + 1u64 < slen {
+                    if sv[i + 1u64] != 10u8 { brk += 1u64 }
+                } else {
+                    match later_first {
+                        .Some(nf) => {
+                            if nf != 10u8 { brk += 1u64 }
+                        },
+                        .None => brk += 1u64,
+                    }
+                }
+            }
+            i += 1u64
+        }
+        total_breaks += brk
+        if slen > 0u64 { later_first = .Some(sv[0u64]) }
+        chunks.push(segv)
+        first_start = start
+        if start == 0u64 || total_breaks > want_lines { break }
+        end = start
+    }
+    let all: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rev: u64 = 0u64
+    while rev < chunks.len() {
+        let seg3: Vec<u8> = chunks[chunks.len() - 1u64 - rev].clone()
+        let sv3: [u8] = seg3
+        all.push_bytes(sv3)
+        rev += 1u64
+    }
+    let av: [u8] = all.view_of()
+    let tstart: u64 = if first_start == 0u64 { start0 } else { 0u64 }
+    let text: str = match (try std.text.from_utf8_slice(av[tstart..av.len()])) {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    let ls: Vec<str> = split_lines(text)
+    let take: u64 = if want_lines < ls.len() { want_lines } else { ls.len() }
+    let from: u64 = ls.len() - take
+    let out: str = ""
+    let k: u64 = from
+    while k < ls.len() {
+        let line: str = ls[k].clone()
+        if full { out.push(line) } else { out.push(elide_line(line)) }
+        out.push("\n")
+        k += 1u64
+    }
+    .Some(out)
+}
+
+fn stream_read_fd(fd: std.os.Fd, op: Op) -> Option<str> needs { std.sys.Fs } {
+    let size: u64 = match (try std.sys.Fs.size(fd)) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    let (gok, start0): (bool, u64) = stream_guard_ok(fd, size)
+    if !gok { return .None }
+    if op.has_head || op.has_lines {
+        let (okw, w0, w1, bounded): (bool, u64, u64, bool) = stream_fwd_window(op)
+        if !okw { return .None }
+        return stream_fwd_inner(fd, size, start0, w0, w1, bounded, op.full)
+    }
+    if op.has_tail {
+        let w: u64 = if op.tail <= 0i64 { 0u64 } else { op.tail.to_u64() }
+        return stream_tail_inner(fd, size, start0, w, op.full)
+    }
+    .None
+}
+
+fn stream_read_out(path: str, op: Op) -> Option<str> needs { std.sys.Fs } {
+    let fd: std.os.Fd = match (try std.sys.Fs.open(path, std.sys.OpenHow.Read)) {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    let r: Option<str> = stream_read_fd(fd, op)
+    std.sys.Fs.close_quiet(move fd)
+    r
 }
 
 fn core_read(path: str, op: Op) -> (str, str, u64, u64) needs { std.sys.Fs } fails { Oops } {
@@ -5458,15 +5701,34 @@ struct ReadEntry {
     sha: str,
     out: str,
     lines: u64,
+    path: str = "",
+    mtime_ns: i64 = 0,
+    size: u64 = 0,
+    stat_ok: bool = false,
 }
 
-fn cache_find(entries: Vec<ReadEntry>, key: str) -> Option<(str, u64)> {
+fn cache_find(entries: Vec<ReadEntry>, key: str) -> Option<ReadEntry> {
     for e in entries {
         if e.key == key {
-            return .Some((e.sha.clone(), e.lines))
+            return .Some(e.clone())
         }
     }
     .None
+}
+
+fn cache_retain_not_path(mut es: Vec<ReadEntry>, path: str) {
+    let kept: Vec<ReadEntry> = Vec.new()
+    for e in es {
+        if e.path != path {
+            kept.push(e.clone())
+        }
+    }
+    es = kept
+}
+
+fn cache_drop_path(cache: std.sync.Mutex<Vec<ReadEntry>>, path: str) {
+    if path.len() == 0u64 { return }
+    cache.with { mut es => cache_retain_not_path(mut es, path.clone()) }
 }
 
 fn cache_put(mut es: Vec<ReadEntry>, move entry: ReadEntry) {
@@ -5496,21 +5758,33 @@ fn serve_read(op: Op, cache: std.sync.Mutex<Vec<ReadEntry>>) -> str needs { std.
     let lines_s: str = if op.has_lines { op.lines.clone() } else { "<none>" }
     let full_s: str = if op.full { "1" } else { "0" }
     let key: str = "${op.path}|${head_s}|${tail_s}|${lines_s}|${full_s}"
+    let st_mtime: i64 = 0
+    let st_size: u64 = 0
+    let st_ok: bool = false
     if !op.full {
-        let hit: Option<(str, u64)> = cache.with { mut es => cache_find(es, key) }
+        match (try std.sys.Fs.stat(op.path)) {
+            .Ok(st) => {
+                if !(st.kind is std.sys.FileKind.Symlink) {
+                    st_mtime = st.modified.ns
+                    st_size = st.len
+                    st_ok = true
+                }
+            },
+            .Err(_) => (),
+        }
+        let hit: Option<ReadEntry> = cache.with { mut es => cache_find(es, key.clone()) }
         match hit {
             .Some(hp) => {
-                let raw: Vec<u8> = rd_bytes(op.path)?
-                if sha_hex(raw) == hp.0 {
-                    let p12: str = hp.0[0..12].clone()
-                    return "UNCHANGED sha256:${p12} bytes:${raw.len()} lines:${hp.1}"
+                if hp.stat_ok && st_ok && hp.mtime_ns == st_mtime && hp.size == st_size {
+                    let p12: str = hp.sha[0..12].clone()
+                    return "UNCHANGED sha256:${p12} bytes:${hp.size} lines:${hp.lines}"
                 }
             },
             .None => (),
         }
     }
-    let (out, sha, _rawlen, lines): (str, str, u64, u64) = core_read(op.path, op)?
-    let entry: ReadEntry = ReadEntry { key: key.clone(), sha: sha.clone(), out: out.clone(), lines: lines }
+    let (out, sha, rawlen, lines): (str, str, u64, u64) = core_read(op.path, op)?
+    let entry: ReadEntry = ReadEntry { key: key.clone(), sha: sha.clone(), out: out.clone(), lines: lines, path: op.path.clone(), mtime_ns: st_mtime, size: rawlen, stat_ok: st_ok }
     cache.with { mut es => cache_put(mut es, move entry) }
     out
 }
@@ -5553,7 +5827,11 @@ fn execute_op(op: Op, cache: std.sync.Mutex<Vec<ReadEntry>>) -> str needs { std.
         return serve_regex_dry(op)?
     }
     if kind == "replace" || kind == "regex" || kind == "json-set" || kind == "write" || kind == "append" || kind == "toml-set" || kind == "env-set" || kind == "delete" || kind == "rename" {
-        return core_file_op(op)?
+        let r: str = core_file_op(op)?
+        cache_drop_path(cache, op.path.clone())
+        if op.to_path.len() > 0u64 { cache_drop_path(cache, op.to_path.clone()) }
+        if op.from_file.len() > 0u64 { cache_drop_path(cache, op.from_file.clone()) }
+        return r
     }
     if kind == "read" {
         return serve_read(op, cache)?
@@ -6111,8 +6389,13 @@ fn h_read(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops
         },
         .None => (),
     }
-    let (out, _sha, _rawlen, _lines): (str, str, u64, u64) = core_read(op.path.clone(), op)?
-    out_str(out)
+    match stream_read_out(op.path.clone(), op) {
+        .Some(s) => out_str(s),
+        .None => {
+            let (out, _sha, _rawlen, _lines): (str, str, u64, u64) = core_read(op.path.clone(), op)?
+            out_str(out)
+        },
+    }
     0u8
 }
 

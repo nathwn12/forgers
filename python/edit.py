@@ -134,10 +134,20 @@ def to_file_nl(fragment, nl):
     return f.replace("\n", nl) if nl == "\r\n" else f
 
 
-def sha256_hex(raw):
-    import hashlib
+_sha256_impl = None
 
-    return hashlib.sha256(raw).hexdigest()
+
+def sha256_hex(raw):
+    global _sha256_impl
+    if _sha256_impl is None:
+        try:
+            from _hashlib import openssl_sha256 as _f
+        except ImportError:
+            import hashlib as _h
+
+            _f = _h.sha256
+        _sha256_impl = _f
+    return _sha256_impl(raw).hexdigest()
 
 
 def _mkstemp(dir_path):
@@ -153,23 +163,35 @@ def _mkstemp(dir_path):
     raise OSError("cannot create temp file")
 
 
-def write_atomic(path, text, backup=True, sync=True, enc="utf-8"):
-    if os.path.islink(path) and not os.path.exists(path):
-        raise OpError(f"{path}: dangling symlink (refusing to write)")
-    target = os.path.realpath(path)
+def write_atomic(path, text, backup=True, sync=True, enc="utf-8", orig_bytes=None):
+    if os.path.islink(path):
+        if not os.path.exists(path):
+            raise OpError(f"{path}: dangling symlink (refusing to write)")
+        target = os.path.realpath(path)
+    else:
+        # No final-component link to resolve: an absolute logical path
+        # names the same file through any symlinked parent directory,
+        # and temp+rename/backup beside it land in the same place.
+        target = os.path.abspath(path)
     data = encode_text(text, enc)
     assert not data.startswith(BOM), "refusing to emit a BOM"
     d = os.path.dirname(target)
-    os.makedirs(d, exist_ok=True)
-    if backup and os.path.exists(target):
-        with open(target, "rb") as fh:
-            orig = fh.read()
-        with open(target + ".pre-edit.bak", "wb") as fh:
-            fh.write(orig)
+    if d and not os.path.isdir(d):
+        os.makedirs(d, exist_ok=True)
     try:
         st_nlink = os.stat(target).st_nlink
+        existed = True
     except OSError:
         st_nlink = 1
+        existed = False
+    if backup and existed:
+        # orig_bytes: caller already holds the target's current bytes
+        # (batch/standalone state), so the backup needs no re-read.
+        if orig_bytes is None:
+            with open(target, "rb") as fh:
+                orig_bytes = fh.read()
+        with open(target + ".pre-edit.bak", "wb") as fh:
+            fh.write(orig_bytes)
     if st_nlink > 1:
         # Hardlinked target: write in place so every link keeps the same
         # inode (temp+rename would silently break the link set).
@@ -784,7 +806,7 @@ def _elide_line(line):
     return line
 
 
-def core_read(path, head=None, tail=None, lines=None, full=False, meta=None):
+def _core_read_whole(path, head=None, tail=None, lines=None, full=False, meta=None):
     with open(path, "rb") as fh:
         raw = fh.read()
     text, _enc = decode_clean(raw, path)
@@ -808,8 +830,109 @@ def core_read(path, head=None, tail=None, lines=None, full=False, meta=None):
     return "\n".join(ls) + ("\n" if ls else "")
 
 
+class _ReadFallback(Exception):
+    """Windowed streaming cannot prove whole-file equivalence; use whole read."""
+
+
+def _read_header_guard(fh, path):
+    """First-8KB guard shared by streaming reads (mirrors decode_clean tiers)."""
+    fh.seek(0)
+    head8 = fh.read(8192)
+    if head8.startswith(_UTF16_LE_BOM) or head8.startswith(_UTF16_BE_BOM):
+        raise _ReadFallback
+    if b"\x00" in head8:
+        raise OpError(f"{path}: binary file (refusing to decode as text)")
+    fh.seek(0)
+
+
+def _decode_window(data):
+    if data.startswith(BOM):
+        data = data[len(BOM):]
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise _ReadFallback
+
+
+def _stream_prefix(fh, need_nl):
+    chunks = []
+    nl = 0
+    for raw_line in fh:
+        chunks.append(raw_line)
+        nl += raw_line.count(b"\n")
+        if nl >= need_nl:
+            break
+    return b"".join(chunks)
+
+
+def _stream_tail(fh, n):
+    if n <= 0:
+        return b""
+    fh.seek(0, 2)
+    size = fh.tell()
+    data = b""
+    pos = size
+    while pos > 0:
+        step = 65536 if pos > 65536 else pos
+        pos -= step
+        fh.seek(pos)
+        data = fh.read(step) + data
+        if data.count(b"\n") > n:
+            break
+    if pos > 0:
+        # Align to just after a newline byte (never inside a UTF-8
+        # multibyte sequence); the n+1 newline condition above guarantees
+        # at least n complete lines remain after the partial fragment.
+        idx = data.find(b"\n")
+        data = data[idx + 1:]
+    return data
+
+
+def core_read(path, head=None, tail=None, lines=None, full=False, meta=None):
+    if meta is not None:
+        return _core_read_whole(path, head, tail, lines, full=full, meta=meta)
+    # Window bounds with exactly the whole-read parse semantics.
+    win_start = 1
+    win_end = None  # None = to EOF
+    tail_n = None
+    if lines:
+        a, _, b = str(lines).partition("-")
+        win_start = max(1, int(a)) if a.strip() else 1
+        win_end = int(b) if b.strip() else None
+    elif head is not None:
+        win_end = int(head)
+    elif tail is not None:
+        tail_n = int(tail)
+    if tail_n is not None and tail_n < 0:
+        return _core_read_whole(path, head, tail, lines, full=full)
+    try:
+        with open(path, "rb") as fh:
+            _read_header_guard(fh, path)
+            if tail_n is not None:
+                text = _decode_window(_stream_tail(fh, tail_n))
+                ls_all = text.splitlines()
+                ls = ls_all[-tail_n:] if tail_n > 0 else []
+            else:
+                # Negative bounds slice from EOF in the whole read, so they
+                # need the full stream; zero collects nothing (guard above
+                # has already run, matching whole-read refusal order).
+                if win_end is None or win_end < 0:
+                    need_nl = float("inf")
+                elif win_end == 0:
+                    need_nl = 0
+                else:
+                    need_nl = win_end
+                text = _decode_window(_stream_prefix(fh, need_nl))
+                ls = text.splitlines()[win_start - 1:win_end]
+    except _ReadFallback:
+        return _core_read_whole(path, head, tail, lines, full=full)
+    if not full:
+        ls = [_elide_line(line) for line in ls]
+    return "\n".join(ls) + ("\n" if ls else "")
+
+
 def _grep_scan(args):
-    path, rx, max_hits = args
+    path, rx, needle, max_hits = args
     try:
         with open(path, "rb") as fh:
             raw = fh.read()
@@ -834,7 +957,7 @@ def _grep_scan(args):
             return [], [path]
     hits = []
     for i, line in enumerate(text.splitlines(), 1):
-        if rx.search(line):
+        if (needle in line) if needle is not None else rx.search(line):
             hits.append((path, i, line))
             if len(hits) >= max_hits:
                 break
@@ -906,13 +1029,25 @@ def _glob_match_segs(psegs, tsegs):
 def _walk_files_rel(base):
     if os.path.basename(os.path.normpath(base)).lower() == ".git":
         return
-    for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = [d for d in dirnames if d.lower() != ".git"]
-        for fn in filenames:
-            full = os.path.join(dirpath, fn)
-            if os.path.isfile(full):
-                rel = os.path.relpath(full, base).replace(os.sep, "/")
-                yield full, rel
+    stack = [base]
+    while stack:
+        d = stack.pop()
+        try:
+            entries = list(os.scandir(d))
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    if e.name.lower() != ".git":
+                        stack.append(e.path)
+                    continue
+                if not e.is_file():
+                    continue
+            except OSError:
+                continue
+            rel = os.path.relpath(e.path, base).replace(os.sep, "/")
+            yield e.path, rel
 
 
 def core_glob(patterns, root="."):
@@ -996,12 +1131,8 @@ def _expand_grep_paths(paths, glob_pat=None):
             if os.path.basename(os.path.normpath(sp)).lower() == ".git":
                 continue
             collected = []
-            for dirpath, dirnames, filenames in os.walk(sp):
-                dirnames[:] = [d for d in dirnames if d.lower() != ".git"]
-                for fn in filenames:
-                    full = os.path.join(dirpath, fn)
-                    rel = os.path.relpath(full, sp).replace(os.sep, "/")
-                    collected.append((rel, full, fn))
+            for full, rel in _walk_files_rel(sp):
+                collected.append((rel, full, os.path.basename(full)))
             collected.sort(key=lambda t: t[0])
             for rel, full, fn in collected:
                 if g_lower is not None and not (
@@ -1016,17 +1147,25 @@ def _expand_grep_paths(paths, glob_pat=None):
 
 
 def core_grep(pattern, files, ignore_case=False, max_matches=200, full=False, glob_pat=None):
-    import re
+    pat = str(pattern)
+    # Literal fast path: a pattern with no regex metacharacters (and no
+    # case folding, whose Unicode semantics differ from str casing) is a
+    # plain substring search; it never imports re.
+    _META = ".^$*+?{}[]|()\\"
+    needle = pat if (not ignore_case and not any(c in _META for c in pat)) else None
+    rx = None
+    if needle is None:
+        import re
 
-    try:
-        rx = re.compile(_translate_re_backrefs(str(pattern)), re.IGNORECASE if ignore_case else 0)
-    except re.error as e:
-        raise OpError(f"unsupported regex construct: {e}")
+        try:
+            rx = re.compile(_translate_re_backrefs(pat), re.IGNORECASE if ignore_case else 0)
+        except re.error as e:
+            raise OpError(f"unsupported regex construct: {e}")
     files = _expand_grep_paths(list(files), glob_pat)
     max_matches = int(max_matches)
     cap = max_matches if max_matches > 0 else None
     per_file = (cap + 1) if cap is not None else float("inf")
-    jobs = [(p, rx, per_file) for p in files]
+    jobs = [(p, rx, needle, per_file) for p in files]
     skipped = []
     if len(files) >= 4:
         from concurrent.futures import ThreadPoolExecutor
@@ -1125,9 +1264,12 @@ def state_for(path, cache):
     key = os.path.abspath(path)
     if key in cache:
         return cache[key]
-    if os.path.exists(path):
+    try:
         with open(path, "rb") as fh:
             raw = fh.read()
+    except FileNotFoundError:
+        raw = None
+    if raw is not None:
         text, enc = decode_clean(raw, path)
         st = {
             "path": path,
@@ -1770,6 +1912,7 @@ def _execute_events(actions):
                     backup=src_state.get("backup", True),
                     sync=src_state.get("sync", True),
                     enc=src_state.get("enc", "utf-8"),
+                    orig_bytes=src_state.get("original_raw"),
                 )
             os.replace(src, dst)
 
@@ -1792,14 +1935,18 @@ def core_file_op(op):
         actions = []
         apply_op_to_state(state, op, cache=cache, actions=actions)
         _execute_events(actions)
+        _serve_cache_drop(path)
         if kind == "delete":
             suffix = " (backup at " + path + ".pre-edit.bak)" if state.get("delete_backup") else ""
             return f"deleted {path}{suffix}"
         dest = op.get("to") or op.get("dest") or op.get("new_path") or op.get("destination")
+        if dest:
+            _serve_cache_drop(str(dest))
         return f"renamed {path} -> {dest}"
     # backup/sync defaults: absent means true (see apply_op_to_state)
     found = apply_op_to_state(state, op)
-    write_atomic(path, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"))
+    write_atomic(path, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"), orig_bytes=state.get("original_raw"))
+    _serve_cache_drop(path)
     if kind == "write":
         return f"written {path} ({len(encode_text(state['current'], state.get('enc', 'utf-8')))} bytes)"
     if kind == "append":
@@ -1837,6 +1984,16 @@ def _serve_read_lock():
     return _SERVE_READ_LOCK
 
 
+def _serve_cache_drop(path):
+    if not _SERVE_READ_CACHE:
+        return
+    ap = os.path.abspath(path)
+    lock = _serve_read_lock()
+    with lock:
+        for k in [k for k in _SERVE_READ_CACHE if os.path.abspath(k[0]) == ap]:
+            del _SERVE_READ_CACHE[k]
+
+
 def _serve_read(op):
     p = op_path(op)
     if not p:
@@ -1850,18 +2007,27 @@ def _serve_read(op):
     if not full:
         with lock:
             entry = _SERVE_READ_CACHE.get(key)
-        if entry is not None:
-            with open(p, "rb") as fh:
-                raw = fh.read()
-            if sha256_hex(raw) == entry["sha256"]:
+        if entry is not None and entry.get("mtime_ns") is not None:
+            try:
+                st = os.stat(p)
+            except OSError:
+                st = None
+            if st is not None and st.st_mtime_ns == entry["mtime_ns"] and st.st_size == entry["size"]:
                 return (
                     f"UNCHANGED sha256:{entry['sha256'][:12]} "
-                    f"bytes:{len(raw)} lines:{entry['line_count']}"
+                    f"bytes:{st.st_size} lines:{entry['line_count']}"
                 )
+    try:
+        st0 = os.stat(p)
+        mtime_ns, size = st0.st_mtime_ns, st0.st_size
+    except OSError:
+        mtime_ns, size = None, None
     meta = {}
     out = core_read(p, head, tail, lines, full=full, meta=meta)
     entry = {
         "sha256": meta.get("sha256"),
+        "mtime_ns": mtime_ns,
+        "size": size,
         "out": out,
         "line_count": meta.get("line_count", 0),
     }
@@ -2103,6 +2269,7 @@ def op_batch(args):
     # validate EVERY op in memory first; write nothing on any failure
     cache = {}
     order = []
+    seen_abs = set()
     actions = []
     for i, op in enumerate(ops):
         label = f"op {i} (index {i})"
@@ -2126,7 +2293,9 @@ def op_batch(args):
             op["hash"] = args.hash_prefix
         try:
             state = state_for(path, cache)
-            if os.path.abspath(path) not in [os.path.abspath(s["path"]) for s in order]:
+            _ap = os.path.abspath(path)
+            if _ap not in seen_abs:
+                seen_abs.add(_ap)
                 order.append(state)
             apply_op_to_state(state, op, cache=cache, actions=actions)
             if (op.get("op") or op.get("kind")) == "rename":
@@ -2201,6 +2370,7 @@ def op_batch(args):
                             backup=dest_backup,
                             sync=st["sync"],
                             enc=st.get("enc", "utf-8"),
+                            orig_bytes=st.get("original_raw"),
                         )
             except (OSError, OpError) as e:
                 return fail(f"batch: write failed: {e}")
@@ -2216,7 +2386,7 @@ def op_batch(args):
                 diffs.append(unified_diff(state["path"], state["original_text"], state["current"], full=full_diff))
     if not dry_run and changed:
         def _write_one(st):
-            write_atomic(st["path"], st["current"], backup=st["backup"], sync=st["sync"], enc=st.get("enc", "utf-8"))
+            write_atomic(st["path"], st["current"], backup=st["backup"], sync=st["sync"], enc=st.get("enc", "utf-8"), orig_bytes=st.get("original_raw"))
             return st["path"]
 
         try:
@@ -2267,7 +2437,7 @@ def op_write(args):
         state, _ = _standalone_write_op(args, "write", text)
     except OpError as e:
         return fail(f"{e}; file untouched")
-    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"))
+    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"), orig_bytes=state.get("original_raw"))
     _bom_note = "no BOM" if state.get("enc", "utf-8") == "utf-8" else "with BOM"
     print(f"{args.file}: written ({len(encode_text(state['current'], state.get('enc', 'utf-8')))} bytes, {_bom_note})")
     return 0
@@ -2281,7 +2451,7 @@ def op_append(args):
         state, _ = _standalone_write_op(args, "append", text)
     except OpError as e:
         return fail(f"{e}; file untouched")
-    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"))
+    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"), orig_bytes=state.get("original_raw"))
     print(f"{args.file}: appended {len(text.encode(ENC))} bytes")
     return 0
 
@@ -2319,7 +2489,7 @@ def op_replace(args):
     if getattr(args, "dry_run", False):
         print(f"{args.file}: dry-run OK, {found} replacement(s) would apply")
         return 0
-    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"))
+    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"), orig_bytes=state.get("original_raw"))
     print(f"{args.file}: {found} replacement(s) applied")
     return 0
 
@@ -2353,7 +2523,7 @@ def op_regex(args):
     if getattr(args, "dry_run", False):
         _write_stdout(unified_diff(args.file, state["original_text"], state["current"]))
         return 0
-    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"))
+    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"), orig_bytes=state.get("original_raw"))
     print(f"{args.file}: {found} replacement(s) applied")
     return 0
 
@@ -2388,7 +2558,7 @@ def op_json_set(args):
     if getattr(args, "dry_run", False):
         print(f"{args.file}: dry-run OK, would set {args.key}")
         return 0
-    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"))
+    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"), orig_bytes=state.get("original_raw"))
     print(f"{args.file}: set {args.key}")
     return 0
 
@@ -2413,7 +2583,7 @@ def _op_typed_set(args, kind):
     if getattr(args, "dry_run", False):
         print(f"{args.file}: dry-run OK, would set {args.key}")
         return 0
-    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"))
+    write_atomic(args.file, state["current"], backup=state["backup"], sync=state["sync"], enc=state.get("enc", "utf-8"), orig_bytes=state.get("original_raw"))
     print(f"{args.file}: set {args.key}")
     return 0
 
