@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -1065,13 +1066,16 @@ func linesKeepEnds(text string) []string {
 	if text == "" {
 		return nil
 	}
-	var out []string
+	out := make([]string, 0, strings.Count(text, "\n")+1)
 	start := 0
-	for i := 0; i < len(text); i++ {
-		if text[i] == '\n' {
-			out = append(out, text[start:i+1])
-			start = i + 1
+	for {
+		i := strings.IndexByte(text[start:], '\n')
+		if i < 0 {
+			break
 		}
+		end := start + i + 1
+		out = append(out, text[start:end])
+		start = end
 	}
 	if start < len(text) {
 		out = append(out, text[start:])
@@ -3436,7 +3440,7 @@ func streamTail(f *os.File, strip int64, n int64, full bool) (string, bool) {
 	if size == 0 {
 		return "", true
 	}
-	var segStart int64
+	segStart := size
 	var ls []string
 	for {
 		segStart -= 65536
@@ -3550,45 +3554,156 @@ func streamCoreRead(path string, headV, tailV, linesV interface{}, full bool) (s
 	return strings.Join(out, "\n") + "\n", true
 }
 
+// scanPlain counts line breaks in seg and reports whether every byte is
+// printable ASCII plus \n, \r and \t. Such bytes are valid UTF-8 and hold no
+// exotic break, so windowed reads touching only them need no UTF-8 or
+// break-class scan. A trailing \r counts as a break; callers carry the CRLF
+// continuation across chunk boundaries.
+func scanPlain(seg []byte) (int, bool) {
+	breaks := 0
+	i := 0
+	n := len(seg)
+	for i+8 <= n {
+		w := binary.LittleEndian.Uint64(seg[i:])
+		if w&0x8080808080808080 != 0 {
+			return 0, false
+		}
+		if (w-0x2020202020202020)&^w&0x8080808080808080 == 0 {
+			i += 8
+			continue
+		}
+		for k := i; k < i+8; k++ {
+			c := seg[k]
+			if c < 0x20 {
+				switch c {
+				case '\n':
+					if k == 0 || seg[k-1] != '\r' {
+						breaks++
+					}
+				case '\r':
+					breaks++
+				case '\t':
+				default:
+					return 0, false
+				}
+			}
+		}
+		i += 8
+	}
+	for ; i < n; i++ {
+		c := seg[i]
+		if c >= 0x80 {
+			return 0, false
+		}
+		if c < 0x20 {
+			switch c {
+			case '\n':
+				if i == 0 || seg[i-1] != '\r' {
+					breaks++
+				}
+			case '\r':
+				breaks++
+			case '\t':
+			default:
+				return 0, false
+			}
+		}
+	}
+	return breaks, true
+}
+
 func streamReadWindowChunked(f *os.File, strip, start1, end1 int64, full bool) (string, bool) {
 	if _, err := f.Seek(strip, io.SeekStart); err != nil {
 		return "", false
 	}
-	var buf []byte
-	chunk := make([]byte, 1<<20)
-	var breaks int64
-	var prevLast byte
-	hasPrev := false
-	for {
-		n, rerr := f.Read(chunk)
+	buf := make([]byte, 1<<20)
+	skip := start1 - 1
+	prevCR := false
+	// Phase 1: scan forward to the start line without retaining bytes.
+	for skip > 0 {
+		n, rerr := f.Read(buf)
 		if n > 0 {
-			seg := chunk[:n]
-			inChunk := int64(countBreaksNL(seg))
-			if hasPrev && prevLast == '\r' && seg[0] == '\n' {
-				inChunk--
+			seg := buf[:n]
+			if prevCR && seg[0] == '\n' {
+				seg = seg[1:]
 			}
-			breaks += inChunk
-			buf = append(buf, seg...)
-			prevLast = seg[n-1]
-			hasPrev = true
-			if breaks >= end1 {
-				break
+			prevCR = false
+			if len(seg) > 0 {
+				cnt, ok := scanPlain(seg)
+				if !ok {
+					return "", false
+				}
+				if int64(cnt) >= skip {
+					off := offsetAfterBreaksNL(seg, int(skip))
+					if off == len(seg) && seg[len(seg)-1] == '\r' {
+						// The matched break ends on CR at the chunk edge; a
+						// following LF belongs to the same break.
+						var one [1]byte
+						m, _ := f.Read(one[:])
+						if m == 1 && one[0] != '\n' {
+							if _, serr := f.Seek(-1, io.SeekCurrent); serr != nil {
+								return "", false
+							}
+						}
+					} else if _, serr := f.Seek(-int64(len(seg)-off), io.SeekCurrent); serr != nil {
+						return "", false
+					}
+					skip = 0
+					break
+				}
+				skip -= int64(cnt)
+				prevCR = seg[len(seg)-1] == '\r'
 			}
 		}
 		if rerr != nil {
-			break
+			if rerr == io.EOF {
+				break
+			}
+			return "", false
 		}
 	}
-	sb := offsetAfterBreaksNL(buf, int(start1-1))
-	eb := offsetAfterBreaksNLFrom(buf, sb, int(end1-(start1-1)))
-	segment := buf[:eb]
-	if !utf8.Valid(segment) {
-		return "", false
+	if skip > 0 {
+		return "", true
 	}
-	if hasExoticBreaks(segment) {
-		return "", false
+	// Phase 2: collect just the requested lines.
+	want := end1 - start1 + 1
+	if want <= 0 {
+		return "", true
 	}
-	ls := splitlinesPy(string(segment[sb:]))
+	step := buf
+	if len(step) > 65536 {
+		step = step[:65536]
+	}
+	var win []byte
+	var breaks int64
+	prevCR = false
+	for breaks < want {
+		n, rerr := f.Read(step)
+		if n > 0 {
+			seg := buf[:n]
+			if prevCR && seg[0] == '\n' {
+				seg = seg[1:]
+			}
+			prevCR = false
+			if len(seg) > 0 {
+				cnt, ok := scanPlain(seg)
+				if !ok {
+					return "", false
+				}
+				win = append(win, seg...)
+				breaks += int64(cnt)
+				prevCR = seg[len(seg)-1] == '\r'
+			}
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
+				break
+			}
+			return "", false
+		}
+	}
+	eb := offsetAfterBreaksNL(win, int(want))
+	ls := splitlinesPy(string(win[:eb]))
 	if len(ls) == 0 {
 		return "", true
 	}
@@ -5270,19 +5385,51 @@ func lcsOpcodes(a, b []string) []opcode {
 	if n == 0 && m == 0 {
 		return nil
 	}
-	if int64(n+1)*int64(m+1) > 4000000 {
-		if equalLines(a, b) {
-			return []opcode{{"equal", 0, n, 0, m}}
-		}
+	if int64(n+1)*int64(m+1) <= 4000000 {
+		return lcsCore(a, b)
+	}
+	// Trim the common prefix/suffix so a small edit deep inside huge inputs
+	// gets a minimal diff instead of the delete-all/insert-all fallback.
+	pre := 0
+	for pre < n && pre < m && a[pre] == b[pre] {
+		pre++
+	}
+	suf := 0
+	for suf < n-pre && suf < m-pre && a[n-1-suf] == b[m-1-suf] {
+		suf++
+	}
+	an, bm := n-pre-suf, m-pre-suf
+	if an == 0 && bm == 0 {
+		return []opcode{{"equal", 0, n, 0, m}}
+	}
+	if int64(an+1)*int64(bm+1) <= 4000000 {
 		var ops []opcode
-		if n > 0 {
-			ops = append(ops, opcode{"delete", 0, n, 0, 0})
+		if pre > 0 {
+			ops = append(ops, opcode{"equal", 0, pre, 0, pre})
 		}
-		if m > 0 {
-			ops = append(ops, opcode{"insert", n, n, 0, m})
+		for _, c := range lcsCore(a[pre:n-suf], b[pre:m-suf]) {
+			ops = append(ops, opcode{c.tag, c.i1 + pre, c.i2 + pre, c.j1 + pre, c.j2 + pre})
+		}
+		if suf > 0 {
+			ops = append(ops, opcode{"equal", n - suf, n, m - suf, m})
 		}
 		return ops
 	}
+	if equalLines(a, b) {
+		return []opcode{{"equal", 0, n, 0, m}}
+	}
+	var ops []opcode
+	if n > 0 {
+		ops = append(ops, opcode{"delete", 0, n, 0, 0})
+	}
+	if m > 0 {
+		ops = append(ops, opcode{"insert", n, n, 0, m})
+	}
+	return ops
+}
+
+func lcsCore(a, b []string) []opcode {
+	n, m := len(a), len(b)
 	// dp[i][j] = LCS length of a[i:], b[j:], stored flat at i*stride+j.
 	stride := m + 1
 	dp := make([]int, (n+1)*stride)
