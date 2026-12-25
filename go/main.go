@@ -4706,6 +4706,106 @@ func optExpectHash(op *JObj) interface{} {
 	return nil
 }
 
+// ---- Cross-process per-file locks (OS-released, byte locks in %TEMP%\forgers-locks) ----
+
+var (
+	procLockFileEx   = kernel32DLL.NewProc("LockFileEx")
+	procUnlockFileEx = kernel32DLL.NewProc("UnlockFileEx")
+)
+
+const lockfileExclusiveLock = 0x00000002
+
+// lockOffset maps an absolute target path to a byte offset in the shared lock
+// file via sha256. Distinct paths colliding on an offset only share a mutex.
+func lockOffset(target string) (uint64, *xerr) {
+	abs, err := filepath.Abs(target)
+	if err != nil {
+		return 0, osify(target, err)
+	}
+	abs = filepath.Clean(abs)
+	if runtime.GOOS == "windows" {
+		abs = strings.ToLower(abs)
+	}
+	sum := sha256.Sum256([]byte(abs))
+	return binary.LittleEndian.Uint64(sum[:8]) & 0x7fffffffffffffff, nil
+}
+
+func lockFilePath() (string, *xerr) {
+	dir := os.Getenv("TEMP")
+	if dir == "" {
+		dir = os.TempDir()
+	}
+	ldir := filepath.Join(dir, "forgers-locks")
+	if err := os.MkdirAll(ldir, 0777); err != nil {
+		return "", osify(ldir, err)
+	}
+	return filepath.Join(ldir, "forgers.lock"), nil
+}
+
+func lockCall(f *os.File, off uint64, unlock bool) (uintptr, error) {
+	var ol syscall.Overlapped
+	ol.Offset = uint32(off & 0xffffffff)
+	ol.OffsetHigh = uint32(off >> 32)
+	if unlock {
+		r1, _, e1 := procUnlockFileEx.Call(uintptr(f.Fd()), 0, 1, 0, uintptr(unsafe.Pointer(&ol)))
+		return r1, e1
+	}
+	r1, _, e1 := procLockFileEx.Call(uintptr(f.Fd()), lockfileExclusiveLock, 0, 1, 0, uintptr(unsafe.Pointer(&ol)))
+	return r1, e1
+}
+
+// lockPaths takes exclusive OS byte locks in one sidecar for every distinct
+// target, in sorted byte-offset order to avoid deadlocks. The OS releases the
+// locks if the process dies; the returned func unlocks and closes the handle.
+func lockPaths(targets []string) (func(), *xerr) {
+	seen := map[uint64]bool{}
+	var offs []uint64
+	for _, t := range targets {
+		if t == "" {
+			continue
+		}
+		off, lerr := lockOffset(t)
+		if lerr != nil {
+			return nil, lerr
+		}
+		if !seen[off] {
+			seen[off] = true
+			offs = append(offs, off)
+		}
+	}
+	if len(offs) == 0 {
+		return func() {}, nil
+	}
+	sort.Slice(offs, func(i, j int) bool { return offs[i] < offs[j] })
+	lp, lerr := lockFilePath()
+	if lerr != nil {
+		return nil, lerr
+	}
+	f, err := os.OpenFile(lp, os.O_CREATE|os.O_RDWR, 0666)
+	if err != nil {
+		return nil, osify(lp, err)
+	}
+	held := make([]uint64, 0, len(offs))
+	release := func() {
+		for i := len(held) - 1; i >= 0; i-- {
+			lockCall(f, held[i], true)
+		}
+		f.Close()
+	}
+	for _, off := range offs {
+		r1, e1 := lockCall(f, off, false)
+		if r1 == 0 {
+			release()
+			if e1 != nil && e1 != syscall.Errno(0) {
+				return nil, opErr(fmt.Sprintf("lock failed for %s: %v", lp, e1))
+			}
+			return nil, opErr(fmt.Sprintf("lock failed for %s", lp))
+		}
+		held = append(held, off)
+	}
+	return release, nil
+}
+
 func doDeletePath(path string, backup bool) *xerr {
 	lst, err := os.Lstat(path)
 	if err != nil {
@@ -4858,7 +4958,40 @@ func coreRenameOp(op *JObj, from string, expect interface{}) (string, *xerr) {
 
 // ---- Core file ops (serve/exec; mirror incumbent core_file_op) ----
 
+func renameDestOf(op *JObj) string {
+	for _, fld := range []string{"to", "dest", "target"} {
+		if tv, has := op.Get(fld); has {
+			if ts, ok := tv.(string); ok {
+				return ts
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
 func coreFileOp(op *JObj) (string, *xerr) {
+	kindV, _ := op.Get("op")
+	kind, _ := kindV.(string)
+	path, perr := reqFileField(op)
+	if perr != nil {
+		return "", perr
+	}
+	targets := []string{path}
+	if kind == "rename" {
+		if to := renameDestOf(op); to != "" {
+			targets = append(targets, to)
+		}
+	}
+	rel, lerr := lockPaths(targets)
+	if lerr != nil {
+		return "", lerr
+	}
+	defer rel()
+	return coreFileOpInner(op)
+}
+
+func coreFileOpInner(op *JObj) (string, *xerr) {
 	kindV, _ := op.Get("op")
 	kind, _ := kindV.(string)
 	path, perr := reqFileField(op)
@@ -5838,6 +5971,35 @@ func runBatch(payload interface{}, cliDryRun, cliNoBackup, cliNoFsync, cliDiff, 
 	default:
 		return fail("batch payload must be an object or list")
 	}
+	var lockTargets []string
+	if defaultPath != "" {
+		lockTargets = append(lockTargets, defaultPath)
+	}
+	for _, opV := range opsArr {
+		obj, isObj := opV.(*JObj)
+		if !isObj {
+			continue
+		}
+		if pv, has := obj.Get("path"); has {
+			if s, ok := pv.(string); ok {
+				lockTargets = append(lockTargets, s)
+			}
+		} else if fv, has := obj.Get("file"); has {
+			if s, ok := fv.(string); ok {
+				lockTargets = append(lockTargets, s)
+			}
+		}
+		if kv, _ := obj.Get("op"); kv == "rename" {
+			if to := renameDestOf(obj); to != "" {
+				lockTargets = append(lockTargets, to)
+			}
+		}
+	}
+	rel, lerr := lockPaths(lockTargets)
+	if lerr != nil {
+		return cliMainCatch(lerr)
+	}
+	defer rel()
 	bc := &batchCtx{files: map[string]*batchFile{}, defaultPath: defaultPath}
 	hasDelRen := false
 	if cliExpectHash != "" && defaultPath != "" {
@@ -6527,6 +6689,11 @@ func extrasErr(p *parsedArgs, n int) string {
 // ---- CLI ops ----
 
 func opStripBom(files []string) int {
+	rel, lerr := lockPaths(files)
+	if lerr != nil {
+		return cliMainCatch(lerr)
+	}
+	defer rel()
 	for _, path := range files {
 		raw, err := os.ReadFile(path)
 		if err != nil {
@@ -6569,6 +6736,11 @@ func cliSourceText(p *parsedArgs) (string, bool, *xerr) {
 }
 
 func opWriteCLI(file string, p *parsedArgs) int {
+	rel, lerr := lockPaths([]string{file})
+	if lerr != nil {
+		return cliMainCatch(lerr)
+	}
+	defer rel()
 	text, have, serr := cliSourceText(p)
 	if serr != nil {
 		return cliMainCatch(serr)
@@ -6598,6 +6770,11 @@ func opWriteCLI(file string, p *parsedArgs) int {
 }
 
 func opAppendCLI(file string, p *parsedArgs) int {
+	rel, lerr := lockPaths([]string{file})
+	if lerr != nil {
+		return cliMainCatch(lerr)
+	}
+	defer rel()
 	text, raw, enc, rerr := readTextEnc(file)
 	if rerr != nil {
 		return cliMainCatch(rerr)
@@ -6625,6 +6802,11 @@ func opAppendCLI(file string, p *parsedArgs) int {
 }
 
 func opReplaceCLI(file string, p *parsedArgs, posOld string, hasPosOld bool, posNew string, hasPosNew bool) int {
+	rel, lerr := lockPaths([]string{file})
+	if lerr != nil {
+		return cliMainCatch(lerr)
+	}
+	defer rel()
 	text, raw, enc, rerr := readTextEnc(file)
 	if rerr != nil {
 		return cliMainCatch(rerr)
@@ -6690,6 +6872,11 @@ func opReplaceCLI(file string, p *parsedArgs, posOld string, hasPosOld bool, pos
 }
 
 func opRegexCLI(file string, p *parsedArgs) int {
+	rel, lerr := lockPaths([]string{file})
+	if lerr != nil {
+		return cliMainCatch(lerr)
+	}
+	defer rel()
 	text, raw, enc, rerr := readTextEnc(file)
 	if rerr != nil {
 		return cliMainCatch(rerr)
@@ -6755,6 +6942,11 @@ func opGlobCLI(p *parsedArgs) int {
 }
 
 func opSetCLI(file, key, value, typeName string, p *parsedArgs) int {
+	rel, lerr := lockPaths([]string{file})
+	if lerr != nil {
+		return cliMainCatch(lerr)
+	}
+	defer rel()
 	text, raw, enc, rerr := readTextEnc(file)
 	if rerr != nil {
 		return cliMainCatch(rerr)
@@ -6781,6 +6973,11 @@ func opSetCLI(file, key, value, typeName string, p *parsedArgs) int {
 }
 
 func opTomlEnvCLI(file, key, value, typeName string, p *parsedArgs, apply func(string, interface{}, interface{}, interface{}) (string, *xerr)) int {
+	rel, lerr := lockPaths([]string{file})
+	if lerr != nil {
+		return cliMainCatch(lerr)
+	}
+	defer rel()
 	text, raw, enc, rerr := readTextEnc(file)
 	if rerr != nil {
 		return cliMainCatch(rerr)
@@ -6807,6 +7004,11 @@ func opTomlEnvCLI(file, key, value, typeName string, p *parsedArgs, apply func(s
 }
 
 func opDeleteCLI(file string, p *parsedArgs) int {
+	rel, lerr := lockPaths([]string{file})
+	if lerr != nil {
+		return cliMainCatch(lerr)
+	}
+	defer rel()
 	lst, err := os.Lstat(file)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -6834,6 +7036,11 @@ func opDeleteCLI(file string, p *parsedArgs) int {
 }
 
 func opRenameCLI(from, to string, p *parsedArgs) int {
+	rel, lerr := lockPaths([]string{from, to})
+	if lerr != nil {
+		return cliMainCatch(lerr)
+	}
+	defer rel()
 	if _, err := os.Lstat(from); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return fail(fileNotFoundErr(from).Msg)
