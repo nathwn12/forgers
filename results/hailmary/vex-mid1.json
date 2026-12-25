@@ -1,0 +1,770 @@
+{
+  "generated_utc": "2026-12-25T16:25:13.184970+00:00",
+  "label": "vex-mid1",
+  "method": {
+    "timing": "subprocess spawn-to-exit wall (cold) / client send-recv wall (serve); sequential blocks per category",
+    "fixtures": "identical bytes per contender; harness warm-reads fixture bytes before every timed run to exclude first-touch OS filter scan cost (identical for all contenders)",
+    "medians": "per-category rounds as coded; serve sessions x3 median or per-rep median in one session",
+    "cmds": {
+      "python": "C:\\Users\\nathan\\AppData\\Local\\Python\\pythoncore-3.15-64\\python.exe Q:\\PROJECTS\\PERSONAL\\public\\forgers\\python\\edit.py",
+      "go": "Q:\\PROJECTS\\PERSONAL\\public\\forgers\\go\\editgo.exe",
+      "rust": "Q:\\PROJECTS\\PERSONAL\\public\\forgers\\rust\\target\\x86_64-pc-windows-gnu\\release\\editrs.exe",
+      "blood": "Q:\\PROJECTS\\PERSONAL\\public\\forgers\\blood\\editblood.exe"
+    }
+  },
+  "categories": {
+    "read_head100_big": {
+      "name": "cold read --head=100 big(200k)",
+      "runs_ms": {
+        "python": [
+          71.173,
+          71.394,
+          82.665,
+          71.932,
+          64.763
+        ],
+        "go": [
+          13.985,
+          10.782,
+          10.842,
+          10.462,
+          12.284
+        ],
+        "rust": [
+          10.947,
+          8.571,
+          8.249,
+          10.406,
+          7.438
+        ],
+        "blood": [
+          16.469,
+          12.063,
+          11.623,
+          11.314,
+          12.792
+        ]
+      },
+      "median_ms": {
+        "python": 71.394,
+        "go": 10.842,
+        "rust": 8.571,
+        "blood": 12.063
+      },
+      "winner": "rust"
+    },
+    "read_mid_big": {
+      "name": "cold read --lines=100000-100050 big",
+      "runs_ms": {
+        "python": [
+          88.136,
+          78.77,
+          78.151,
+          76.105,
+          80.322
+        ],
+        "go": [
+          26.003,
+          28.271,
+          27.967,
+          29.591,
+          22.232
+        ],
+        "rust": [
+          25.697,
+          28.575,
+          16.052,
+          13.373,
+          21.598
+        ],
+        "blood": [
+          19.142,
+          14.923,
+          12.064,
+          11.571,
+          12.642
+        ]
+      },
+      "median_ms": {
+        "python": 78.77,
+        "go": 27.967,
+        "rust": 21.598,
+        "blood": 12.642
+      },
+      "winner": "blood"
+    },
+    "replace_cold_nobackup": {
+      "name": "cold replace --no-backup (S2)",
+      "runs_ms": {
+        "python": [
+          66.392,
+          64.096,
+          63.84,
+          65.541,
+          65.232,
+          62.223,
+          66.577,
+          62.842,
+          66.926
+        ],
+        "go": [
+          13.837,
+          12.202,
+          11.165,
+          11.147,
+          10.931,
+          10.188,
+          12.389,
+          13.058,
+          12.514
+        ],
+        "rust": [
+          35.674,
+          8.447,
+          9.302,
+          7.834,
+          7.987,
+          7.933,
+          9.515,
+          8.526,
+          8.968
+        ],
+        "blood": [
+          14.587,
+          11.953,
+          11.059,
+          11.406,
+          10.521,
+          12.261,
+          10.796,
+          11.548,
+          12.149
+        ]
+      },
+      "median_ms": {
+        "python": 65.232,
+        "go": 12.202,
+        "rust": 8.526,
+        "blood": 11.548
+      },
+      "winner": "rust"
+    },
+    "replace_cold_default": {
+      "name": "cold replace default backup+diff --count=2",
+      "runs_ms": {
+        "python": [
+          73.652,
+          64.563,
+          61.461,
+          69.195,
+          59.341,
+          65.939,
+          66.397,
+          60.584,
+          69.226
+        ],
+        "go": [
+          17.664,
+          14.054,
+          12.658,
+          11.829,
+          13.495,
+          11.728,
+          11.271,
+          12.369,
+          11.285
+        ],
+        "rust": [
+          11.308,
+          8.537,
+          8.06,
+          10.122,
+          8.857,
+          8.55,
+          8.621,
+          8.166,
+          8.667
+        ],
+        "blood": [
+          14.209,
+          10.78,
+          10.988,
+          11.714,
+          10.698,
+          10.945,
+          12.168,
+          12.262,
+          11.9
+        ]
+      },
+      "median_ms": {
+        "python": 65.939,
+        "go": 12.369,
+        "rust": 8.621,
+        "blood": 11.714
+      },
+      "winner": "rust"
+    },
+    "batch24_seq_diff": {
+      "name": "batch24 seq diff-on (S3)",
+      "runs_ms": {
+        "python": [
+          89.268,
+          79.077,
+          80.497,
+          78.024,
+          77.917
+        ],
+        "go": [
+          14.824,
+          11.535,
+          13.368,
+          11.998,
+          11.144
+        ],
+        "rust": [
+          11.759,
+          9.459,
+          9.392,
+          9.947,
+          8.627
+        ],
+        "blood": [
+          14.574,
+          11.373,
+          12.15,
+          14.031,
+          11.969
+        ]
+      },
+      "median_ms": {
+        "python": 79.077,
+        "go": 11.998,
+        "rust": 9.459,
+        "blood": 12.15
+      },
+      "winner": "rust"
+    },
+    "batch24_seq_nodiff": {
+      "name": "batch24 seq diff-off (S5)",
+      "runs_ms": {
+        "python": [
+          91.611,
+          79.784,
+          75.602,
+          69.85,
+          69.158
+        ],
+        "go": [
+          10.794,
+          10.787,
+          11.977,
+          12.211,
+          10.774
+        ],
+        "rust": [
+          9.621,
+          8.841,
+          10.035,
+          9.233,
+          9.503
+        ],
+        "blood": [
+          13.482,
+          14.636,
+          12.714,
+          13.685,
+          12.241
+        ]
+      },
+      "median_ms": {
+        "python": 75.602,
+        "go": 10.794,
+        "rust": 9.503,
+        "blood": 13.482
+      },
+      "winner": "rust"
+    },
+    "batch24_parallel": {
+      "name": "batch24 parallel (S4)",
+      "runs_ms": {
+        "python": [
+          138.726,
+          134.592,
+          130.868,
+          121.167,
+          117.713
+        ],
+        "go": [
+          30.082,
+          30.631,
+          29.153,
+          27.177,
+          26.702
+        ],
+        "rust": [
+          27.427,
+          25.959,
+          28.109,
+          27.523,
+          28.968
+        ],
+        "blood": [
+          36.764,
+          37.461,
+          35.439,
+          35.713,
+          35.519
+        ]
+      },
+      "median_ms": {
+        "python": 130.868,
+        "go": 29.153,
+        "rust": 27.523,
+        "blood": 35.713
+      },
+      "winner": "rust"
+    },
+    "batch50_write": {
+      "name": "batch50 write nobackup nofsync",
+      "runs_ms": {
+        "python": [
+          129.282,
+          117.302,
+          128.462,
+          146.604,
+          134.653
+        ],
+        "go": [
+          82.409,
+          91.321,
+          88.677,
+          95.926,
+          83.85
+        ],
+        "rust": [
+          71.662,
+          76.222,
+          81.85,
+          76.729,
+          81.482
+        ],
+        "blood": [
+          72.63,
+          80.319,
+          84.049,
+          80.904,
+          76.448
+        ]
+      },
+      "median_ms": {
+        "python": 129.282,
+        "go": 88.677,
+        "rust": 76.729,
+        "blood": 80.319
+      },
+      "winner": "rust"
+    },
+    "batch50_edit": {
+      "name": "batch50 edit nobackup nofsync any",
+      "runs_ms": {
+        "python": [
+          108.109,
+          112.729,
+          109.864,
+          115.67,
+          117.86
+        ],
+        "go": [
+          56.105,
+          45.681,
+          61.239,
+          49.944,
+          46.756
+        ],
+        "rust": [
+          48.763,
+          47.546,
+          45.924,
+          45.113,
+          48.272
+        ],
+        "blood": [
+          44.415,
+          51.278,
+          48.978,
+          46.147,
+          46.825
+        ]
+      },
+      "median_ms": {
+        "python": 112.729,
+        "go": 49.944,
+        "rust": 47.546,
+        "blood": 46.825
+      },
+      "winner": "blood"
+    },
+    "batch50_regex": {
+      "name": "batch50 regex nobackup nofsync any",
+      "runs_ms": {
+        "python": [
+          111.035,
+          116.085,
+          107.814,
+          115.236,
+          113.608
+        ],
+        "go": [
+          54.87,
+          48.698,
+          47.374,
+          47.24,
+          43.186
+        ],
+        "rust": [
+          66.887,
+          49.065,
+          46.151,
+          54.017,
+          45.93
+        ],
+        "blood": [
+          44.614,
+          44.013,
+          43.876,
+          51.367,
+          44.826
+        ]
+      },
+      "median_ms": {
+        "python": 113.608,
+        "go": 47.374,
+        "rust": 49.065,
+        "blood": 44.614
+      },
+      "winner": "blood"
+    },
+    "edit_large_diff": {
+      "name": "cold replace in 12MB file diff-on",
+      "runs_ms": {
+        "python": [
+          118.975,
+          101.657,
+          97.663
+        ],
+        "go": [
+          41.664,
+          40.334,
+          41.88
+        ],
+        "rust": [
+          45.405,
+          38.633,
+          37.992
+        ],
+        "blood": [
+          55.064,
+          56.401,
+          58.042
+        ]
+      },
+      "median_ms": {
+        "python": 101.657,
+        "go": 41.664,
+        "rust": 38.633,
+        "blood": 56.401
+      },
+      "winner": "rust"
+    },
+    "edit_large_dryrun": {
+      "name": "cold replace dry-run (no diff out) 12MB",
+      "runs_ms": {
+        "python": [
+          92.345,
+          79.431,
+          80.298
+        ],
+        "go": [
+          25.8,
+          24.991,
+          21.23
+        ],
+        "rust": [
+          23.536,
+          19.506,
+          21.621
+        ],
+        "blood": [
+          39.464,
+          38.707,
+          40.507
+        ]
+      },
+      "median_ms": {
+        "python": 80.298,
+        "go": 24.991,
+        "rust": 21.621,
+        "blood": 39.464
+      },
+      "winner": "rust"
+    },
+    "write_cli": {
+      "name": "cold write --from 200lines",
+      "runs_ms": {
+        "python": [
+          64.921,
+          62.285,
+          59.888,
+          60.258,
+          63.953,
+          63.394,
+          62.862,
+          61.48,
+          60.401
+        ],
+        "go": [
+          13.961,
+          10.36,
+          13.178,
+          12.122,
+          11.153,
+          11.613,
+          11.029,
+          10.869,
+          11.006
+        ],
+        "rust": [
+          10.658,
+          8.173,
+          7.461,
+          7.371,
+          8.297,
+          8.336,
+          7.764,
+          8.934,
+          7.456
+        ],
+        "blood": [
+          13.678,
+          10.062,
+          9.761,
+          10.471,
+          11.308,
+          11.12,
+          11.185,
+          10.805,
+          11.512
+        ]
+      },
+      "median_ms": {
+        "python": 62.285,
+        "go": 11.153,
+        "rust": 8.173,
+        "blood": 11.12
+      },
+      "winner": "rust"
+    },
+    "serve_hash24_read24": {
+      "name": "serve hash24 (+read24 supp)",
+      "sessions_ms": {
+        "python": [
+          11.087,
+          10.812,
+          10.939
+        ],
+        "go": [
+          4.796,
+          5.184,
+          4.809
+        ],
+        "rust": [
+          4.462,
+          4.453,
+          4.483
+        ],
+        "blood": [
+          4.597,
+          4.512,
+          4.778
+        ]
+      },
+      "median_ms": {
+        "python": 10.939,
+        "go": 4.809,
+        "rust": 4.462,
+        "blood": 4.597
+      },
+      "winner": "rust",
+      "read_median_ms": {
+        "python": 5.803,
+        "go": 4.799,
+        "rust": 5.807,
+        "blood": 8.162
+      },
+      "sessions": {
+        "python": [
+          {
+            "hash_ms": 11.087,
+            "read_ms": 5.693
+          },
+          {
+            "hash_ms": 10.812,
+            "read_ms": 5.803
+          },
+          {
+            "hash_ms": 10.939,
+            "read_ms": 5.968
+          }
+        ],
+        "go": [
+          {
+            "hash_ms": 4.796,
+            "read_ms": 5.039
+          },
+          {
+            "hash_ms": 5.184,
+            "read_ms": 4.665
+          },
+          {
+            "hash_ms": 4.809,
+            "read_ms": 4.799
+          }
+        ],
+        "rust": [
+          {
+            "hash_ms": 4.462,
+            "read_ms": 6.067
+          },
+          {
+            "hash_ms": 4.453,
+            "read_ms": 5.703
+          },
+          {
+            "hash_ms": 4.483,
+            "read_ms": 5.807
+          }
+        ],
+        "blood": [
+          {
+            "hash_ms": 4.597,
+            "read_ms": 8.162
+          },
+          {
+            "hash_ms": 4.512,
+            "read_ms": 8.006
+          },
+          {
+            "hash_ms": 4.778,
+            "read_ms": 8.569
+          }
+        ]
+      }
+    },
+    "serve_replace24_syncdefault": {
+      "name": "serve replace24 sync-default backup:false",
+      "sessions_ms": {
+        "python": [
+          26.536,
+          28.784,
+          25.078
+        ],
+        "go": [
+          23.491,
+          26.549,
+          24.791
+        ],
+        "rust": [
+          27.18,
+          27.853,
+          27.975
+        ],
+        "blood": [
+          26.355,
+          26.224,
+          29.261
+        ]
+      },
+      "median_ms": {
+        "python": 26.536,
+        "go": 24.791,
+        "rust": 27.853,
+        "blood": 26.355
+      },
+      "winner": "go"
+    },
+    "serve_replace24_nosync": {
+      "name": "serve replace24 sync:false backup:false",
+      "sessions_ms": {
+        "python": [
+          20.961,
+          22.554,
+          18.546
+        ],
+        "go": [
+          21.089,
+          21.437,
+          21.784
+        ],
+        "rust": [
+          24.859,
+          21.768,
+          23.98
+        ],
+        "blood": [
+          22.74,
+          21.581,
+          20.114
+        ]
+      },
+      "median_ms": {
+        "python": 20.961,
+        "go": 21.437,
+        "rust": 23.98,
+        "blood": 21.581
+      },
+      "winner": "python"
+    },
+    "serve_regex_items": {
+      "name": "serve regex items2000 nosync",
+      "runs_ms": {
+        "python": [
+          3.324,
+          2.736,
+          1.949,
+          2.126,
+          2.366
+        ],
+        "go": [
+          2.47,
+          2.207,
+          2.08,
+          2.614,
+          2.263
+        ],
+        "rust": [
+          7.147,
+          6.443,
+          7.126,
+          7.091,
+          6.821
+        ],
+        "blood": [
+          4.634,
+          4.79,
+          4.107,
+          4.357,
+          3.991
+        ]
+      },
+      "median_ms": {
+        "python": 2.366,
+        "go": 2.263,
+        "rust": 7.091,
+        "blood": 4.357
+      },
+      "winner": "go"
+    }
+  },
+  "errors": []
+}

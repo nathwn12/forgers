@@ -1,10 +1,29 @@
 # edit-gauntlet SPEC (frozen, all contenders build exactly this)
 
-One tool, four implementations: Python (edit.py), Go (editgo.exe), Rust
-(editrs.exe), Blood (editblood.exe). Same commands, same semantics, same
-guards. Rust is the default read/write wrapper in ~/.config/muse/_tools/
-(Blood measured slower than Rust/Go on spawn, cold, batch, and serve timings
-in the four-way gauntlet; see README Benchmarks).
+One tool, four implementations: Rust (editrs.exe), Go (editgo.exe), Blood
+(editblood.exe), Python (edit.py). Same commands, same semantics, same
+guards. Rust (editrs.exe) is the default read/write wrapper; Python
+(edit.py) is the fallback when no compiler is handy. Go and Blood stay
+available and implement the same contract. The command contract below is
+unchanged by the default switch; see README Benchmarks and
+results/default-summary.md for the measured evidence.
+
+## Default engine
+
+- Default: Rust (rust/target/x86_64-pc-windows-gnu/release/editrs.exe), built
+  from rust/src/main.rs with `cargo build --release --target
+  x86_64-pc-windows-gnu` in rust/. Highest overall speed in the 2026-12-26
+  hunt-final bench: 9.80 ms geomean, 634.9 ms total, 16 of 29 category wins
+  (Blood 10.79 / 656.1 / 10, Go 12.13 / 696.1 / 2, Python 31.48 / 1850.4 / 1).
+- Fallback: Python (python/edit.py), stdlib only, no build step.
+- Available: Go (editgo.exe) and Blood (editblood.exe), same commands and
+  guards. scripts/build-blood.ps1 rebuilds Blood into a scratch output and
+  runs the smoke suite; it refuses to overwrite blood/editblood.exe.
+- Engine precedence: run rust editrs.exe by default; fall back to
+  python/edit.py when the Rust binary is unavailable or cannot run on the
+  host; Go and Blood remain supported alternatives.
+- Notes below that describe Rust as the default engine record the state at
+  those measurement dates; this section is the current default.
 
 ## Global rules (all contenders)
 - Output is always UTF-8 WITHOUT BOM. Reading strips a BOM if present.
@@ -67,6 +86,19 @@ in the four-way gauntlet; see README Benchmarks).
    {"id":N,"ok":false,"error":"...","ms":X}. async:true runs in a pool and may
    answer out of order (id correlates). ping -> out "pong".
 
+## Concurrency (v7, all engines)
+- Every mutating operation (CLI replace/regex/set/toml-set/env-set/json-set/
+  delete/rename, batch, serve mutating ops) takes an OS-released per-target
+  lock keyed by the sha256 of the absolute target path (sidecar file under
+  %TEMP%\forgers-locks; Windows LockFileEx byte lock; Blood falls back to
+  exclusive-create with PID liveness when no OS lock is available).
+- Two processes editing the same file serialize: disjoint edits both apply,
+  and a count/hash guard that no longer matches fails rc 2 instead of
+  silently overwriting. Batch locks touched paths in sorted order (no
+  deadlock). A killed process releases its lock; the next run proceeds
+  immediately.
+- Read-only ops (read/grep/hash/check) do not lock.
+
 ## Notes per language
 - Python: single file edit.py, stdlib only, run as `python edit.py ...`.
 - Go: single main package, stdlib only, `go build -o editgo.exe .`
@@ -118,7 +150,7 @@ Verified lead-side per wrapper: headline probe (CRLF/no-NL apply byte-exact, JSO
 
 - Phase-5 Blood changes: grep literal fast path, detached `spawn_io` for run-op, single-lstat write path, mkdirs fast-check, single-pass replace, serve ping fast path. Rejected after measurement: lazy PoolTasks, PGO, `--opt z`, `--lto full`, sequential S4.
 - Lead verification (fresh gauntlet A1-A9 9/9 for all four + quiet sequential race, `results/speed-race.json`, errors=0): Rust wins 7/10 — S1 spawn 7.265 vs Blood 8.935, S2 cold-single 6.105 vs 8.436, S3 batch-seq-diff 6.111 vs 8.492, S4 batch-parallel 24.581 vs 33.036, S5 batch-seq-nodiff 6.364 vs 9.107, S7 daemon-hash 4.172 vs 4.573, S10 ping p50 0.059 vs 0.065. Blood wins S9 cold grep outright (10.921 ms; blood-old baseline 148.863, a 13.6x gain; Rust 98.421) and beats Rust on S6 daemon replaces (22.703 vs 23.272; Go wins the category at 21.212) and S8 daemon run-op (165.808 vs 168.534; Python wins at 160.262). Blood vs its own pre-fix baseline: S6 4.58x, S7 16.3x, S8 1.52x, S10 39.3x.
-- The phase-5 builder's sweep claim did not reproduce: its Blood medians mostly matched the lead re-race (S3 8.544 claimed vs 8.492 measured; S9 10.882 vs 10.921; S6 22.901 vs 22.703), but its Rust comparators (spawn 6.614, cold-single 8.401) did not hold under a quiet sequential re-race (7.265 / 6.105). Verdict: no sweep. Rust remains the default engine and Python the fallback; the installed default binary is unchanged.
+- The phase-5 builder's sweep claim did not reproduce: its Blood medians mostly matched the lead re-race (S3 8.544 claimed vs 8.492 measured; S9 10.882 vs 10.921; S6 22.901 vs 22.703), but its Rust comparators (spawn 6.614, cold-single 8.401) did not hold under a quiet sequential re-race (7.265 / 6.105). Verdict: no sweep. Rust remained the default engine and Python the fallback at that time (the default is Rust again after the 2026-12-26 hunt-final sweep; see Default engine at the top); the installed default binary was unchanged by that wave.
 - Phase-6 flag probe (lead re-measured 2026-12-25, quiet sequential spawn medians x15, same window): current `--opt 3 --lto thin` 6.843–6.924 ms (1,264,128 B); `--opt z --lto thin` 7.382 ms (971,776 B); `--opt s --lto thin` 7.314 ms (986,112 B); `--opt 3 --lto full` 6.937 ms (1,238,528 B); Rust comparator 4.879 ms. Smaller binaries spawn slower; LTO-full is a tie within noise. No flag variant is adopted — the spawn/cold gap is runtime-startup bound, not codegen bound. Cold-single Blood work itself (cold minus spawn ~1.3 ms) is already at or below Rust's (~1.6 ms); the entire cold gap is startup.
 
 ## Expansion v6 (glob, directory grep, regex)
