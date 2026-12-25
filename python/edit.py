@@ -28,6 +28,10 @@ class OpError(Exception):
     pass
 
 
+class _CliError(Exception):
+    """Command-line parse failure: main() reports it via fail() (rc 2)."""
+
+
 def sniff_encoding(raw):
     if raw.startswith(_UTF16_LE_BOM):
         return "utf-16-le"
@@ -2657,21 +2661,44 @@ class _NS:
 _VALUE_ALIASES = {"hash": "hash_prefix", "expect_hash": "hash_prefix", "max_matches": "max"}
 
 
-def _split_flags(tokens, value_flags, bool_flags):
+def _is_known_flag_token(t, value_flags, bool_flags):
+    if t in ("-h", "--help") or t in bool_flags or t in value_flags:
+        return True
+    if any(t.startswith(f + "=") for f in value_flags):
+        return True
+    return any(t.startswith(b + "=") for b in bool_flags if b.startswith("--"))
+
+
+def _split_flags(tokens, value_flags, bool_flags, literal_slots=0, max_pos=None):
     """Parse simple argv into (positionals, opts); None means 'use argparse'.
 
-    Only plain forms are handled here (--flag value, --flag=value, bare
-    boolean flags); anything else (unknown flags, abbreviations, missing
-    values, -h/--help) returns None so the argparse path decides, keeping
-    its surface behavior identical for complex invocations.
+    Flag-collision rules (SPEC v6.1): the first standalone '--' ends flag
+    parsing and every later token is a positional verbatim. For fixed-arity
+    commands (literal_slots = positional arity), an unknown dash token is
+    consumed as the next positional literal while a literal slot is
+    unfilled; known flags (exact names, --name=value forms, known short
+    flags) still parse as flags anywhere. Once the slots are filled, an
+    unknown dash token is a strict-tail error (_CliError, rc 2). Variadic
+    commands pass literal_slots=0 (grep passes 1 for PATTERN only), so
+    unknown dash tokens refuse rc 2 until '--'. Single '-' is a positional.
+    -h/--help and missing-value forms return None so argparse decides.
     """
     pos, opts = [], {}
+
+    def _append_pos(tok):
+        if max_pos is not None and len(pos) >= max_pos:
+            raise _CliError(f"unexpected extra positional {tok}")
+        pos.append(tok)
+
     i = 0
     while i < len(tokens):
         t = tokens[i]
         if t == "--":
-            pos.extend(tokens[i + 1:])
+            for extra_tok in tokens[i + 1:]:
+                _append_pos(extra_tok)
             break
+        if t in ("-h", "--help"):
+            return None
         if t == "-i" and "-i" in bool_flags:
             opts["ignore_case"] = True
             i += 1
@@ -2685,7 +2712,7 @@ def _split_flags(tokens, value_flags, bool_flags):
             raw_key = f[2:].replace("-", "_")
             key = _VALUE_ALIASES.get(raw_key, raw_key)
             if t == f:
-                if i + 1 >= len(tokens) or (tokens[i + 1].startswith("-") and tokens[i + 1] != "-"):
+                if i + 1 >= len(tokens) or _is_known_flag_token(tokens[i + 1], value_flags, bool_flags):
                     return None
                 opts[key] = tokens[i + 1]
                 i += 2
@@ -2698,9 +2725,15 @@ def _split_flags(tokens, value_flags, bool_flags):
                 break
         if matched:
             continue
-        if t.startswith("-") and t != "-":
+        if any(t.startswith(b + "=") for b in bool_flags if b.startswith("--")):
             return None
-        pos.append(t)
+        if t.startswith("-") and t != "-":
+            if literal_slots is None or len(pos) < literal_slots:
+                _append_pos(t)
+                i += 1
+                continue
+            raise _CliError(f"unknown flag {t}")
+        _append_pos(t)
         i += 1
     return pos, opts
 
@@ -2710,6 +2743,7 @@ def _fast_replace(rest):
         rest,
         {"--count", "--hash", "--hash-prefix", "--expect-hash", "--old", "--new", "--old-file", "--new-file"},
         {"--dry-run", "--no-backup", "--no-fsync"},
+        literal_slots=3, max_pos=3,
     )
     if res is None:
         return None
@@ -2730,6 +2764,7 @@ def _fast_set(rest):
         rest,
         {"--type", "--hash", "--hash-prefix", "--expect-hash"},
         {"--dry-run", "--no-backup", "--no-fsync"},
+        literal_slots=3, max_pos=3,
     )
     if res is None:
         return None
@@ -2748,7 +2783,7 @@ def _fast_set(rest):
 
 
 def _fast_read(rest):
-    res = _split_flags(rest, {"--head", "--tail", "--lines"}, {"--full"})
+    res = _split_flags(rest, {"--head", "--tail", "--lines"}, {"--full"}, literal_slots=1, max_pos=1)
     if res is None:
         return None
     pos, opts = res
@@ -2766,7 +2801,7 @@ def _fast_read(rest):
 
 
 def _fast_grep(rest):
-    res = _split_flags(rest, {"--max", "--max-matches", "--glob"}, {"--ignore-case", "--case-insensitive", "-i", "--full"})
+    res = _split_flags(rest, {"--max", "--max-matches", "--glob"}, {"--ignore-case", "--case-insensitive", "-i", "--full"}, literal_slots=1)
     if res is None:
         return None
     pos, opts = res
@@ -2781,7 +2816,7 @@ def _fast_grep(rest):
 
 
 def _fast_glob(rest):
-    res = _split_flags(rest, {"--root"}, set())
+    res = _split_flags(rest, {"--root"}, set(), literal_slots=0)
     if res is None:
         return None
     pos, opts = res
@@ -2793,16 +2828,24 @@ def _fast_glob(rest):
 def _fast_regex(rest):
     res = _split_flags(
         rest,
-        {"--count", "--hash", "--hash-prefix", "--expect-hash"},
+        {"--count", "--hash", "--hash-prefix", "--expect-hash", "--pattern", "--repl", "--new"},
         {"--dry-run", "--no-backup", "--no-fsync"},
+        literal_slots=3, max_pos=3,
     )
     if res is None:
         return None
     pos, opts = res
-    if len(pos) != 3:
+    if not pos:
         return None
+    extra = pos[1:]
+    pattern = opts.get("pattern")
+    if pattern is None and len(extra) >= 1:
+        pattern = extra[0]
+    repl = opts.get("repl", opts.get("new"))
+    if repl is None and len(extra) >= 2:
+        repl = extra[1]
     return op_regex, _NS(
-        file=pos[0], pattern=pos[1], repl=pos[2], pattern_repl=[],
+        file=pos[0], pattern=pattern, repl=repl, pattern_repl=extra,
         count=opts.get("count", "1"), dry_run=bool(opts.get("dry_run", False)),
         no_backup=bool(opts.get("no_backup", False)), no_fsync=bool(opts.get("no_fsync", False)),
         hash_prefix=opts.get("hash_prefix"),
@@ -2824,6 +2867,7 @@ def _fast_batch(rest):
         rest,
         {"--ops", "--mode", "--hash", "--hash-prefix", "--expect-hash"},
         {"--dry-run", "--no-backup", "--no-fsync", "--no-diff", "--full"},
+        literal_slots=1, max_pos=1,
     )
     if res is None:
         return None
@@ -2847,6 +2891,7 @@ def _fast_typed_set(rest, fn):
         rest,
         {"--type", "--hash", "--hash-prefix", "--expect-hash"},
         {"--dry-run", "--no-backup", "--no-fsync"},
+        literal_slots=3, max_pos=3,
     )
     if res is None:
         return None
@@ -2865,7 +2910,7 @@ def _fast_typed_set(rest, fn):
 
 
 def _fast_delete(rest):
-    res = _split_flags(rest, {"--hash", "--hash-prefix", "--expect-hash"}, {"--no-backup", "--no-fsync"})
+    res = _split_flags(rest, {"--hash", "--hash-prefix", "--expect-hash"}, {"--no-backup", "--no-fsync"}, literal_slots=1, max_pos=1)
     if res is None:
         return None
     pos, opts = res
@@ -2878,13 +2923,43 @@ def _fast_delete(rest):
 
 
 def _fast_rename(rest):
-    res = _split_flags(rest, {"--hash", "--hash-prefix", "--expect-hash"}, set())
+    res = _split_flags(rest, {"--hash", "--hash-prefix", "--expect-hash"}, set(), literal_slots=2, max_pos=2)
     if res is None:
         return None
     pos, opts = res
     if len(pos) != 2:
         return None
     return op_rename, _NS(from_path=pos[0], to_path=pos[1], hash_prefix=opts.get("hash_prefix"))
+
+
+def _fast_write_like(rest, fn):
+    res = _split_flags(
+        rest,
+        {"--from", "--text", "--hash", "--hash-prefix", "--expect-hash"},
+        {"--no-backup", "--no-fsync"},
+        literal_slots=2, max_pos=2,
+    )
+    if res is None:
+        return None
+    pos, opts = res
+    if not pos:
+        return None
+    return fn, _NS(
+        file=pos[0], text_pos=pos[1] if len(pos) > 1 else None,
+        text=opts.get("text"), from_file=opts.get("from"),
+        no_backup=bool(opts.get("no_backup", False)), no_fsync=bool(opts.get("no_fsync", False)),
+        hash_prefix=opts.get("hash_prefix"),
+    )
+
+
+def _fast_strip_bom(rest):
+    res = _split_flags(rest, set(), set(), literal_slots=None, max_pos=None)
+    if res is None:
+        return None
+    pos, _opts = res
+    if not pos:
+        return None
+    return op_strip_bom, _NS(files=pos)
 
 
 def _fast_dispatch(argv):
@@ -2916,6 +2991,12 @@ def _fast_dispatch(argv):
         return _fast_files(rest, op_hash)
     if cmd == "check":
         return _fast_files(rest, op_check)
+    if cmd == "write":
+        return _fast_write_like(rest, op_write)
+    if cmd == "append":
+        return _fast_write_like(rest, op_append)
+    if cmd == "strip-bom":
+        return _fast_strip_bom(rest)
     if cmd == "batch":
         return _fast_batch(rest)
     if cmd == "serve" and not rest:
@@ -2925,7 +3006,15 @@ def _fast_dispatch(argv):
 
 def main(argv=None):
     tokens = list(sys.argv[1:] if argv is None else argv)
-    fast = _fast_dispatch(tokens)
+    try:
+        fast = _fast_dispatch(tokens)
+    except _CliError as e:
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+        return fail(str(e))
     if fast is None:
         return _main_argparse(tokens)
     fn, args = fast

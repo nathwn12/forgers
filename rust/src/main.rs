@@ -4267,7 +4267,13 @@ impl Parsed {
     }
 }
 
-fn parse_cli(args: &[String], value_flags: &[&str], bool_flags: &[&str]) -> Res<Parsed> {
+fn parse_cli(
+    args: &[String],
+    value_flags: &[&str],
+    bool_flags: &[&str],
+    literal_slots: usize,
+    max_pos: usize,
+) -> Res<Parsed> {
     let mut pos: Vec<String> = Vec::new();
     let mut flags: HashMap<String, Option<String>> = HashMap::new();
     let mut i = 0usize;
@@ -4303,6 +4309,10 @@ fn parse_cli(args: &[String], value_flags: &[&str], bool_flags: &[&str]) -> Res<
                 flags.insert(name.to_string(), Some(val));
             } else if bool_flags.contains(&name) {
                 flags.insert(name.to_string(), Some(String::new()));
+            } else if name != "help" && pos.len() < literal_slots {
+                // v6.1 arity-literal: unknown dash token fills an open
+                // required positional slot verbatim.
+                pos.push(tok.clone());
             } else {
                 return Err(format!("unknown flag --{name}"));
             }
@@ -4312,15 +4322,12 @@ fn parse_cli(args: &[String], value_flags: &[&str], bool_flags: &[&str]) -> Res<
         if tok.starts_with('-') && tok.len() > 1 && tok != "-" {
             // short flags: only -i carries meaning in this tool
             let chars: Vec<char> = tok[1..].chars().collect();
-            let mut ok = true;
-            for ch in &chars {
-                if *ch == 'i' && bool_flags.contains(&"ignore-case") {
-                    flags.insert("ignore-case".to_string(), Some(String::new()));
-                } else {
-                    ok = false;
-                }
-            }
-            if !ok {
+            let known = bool_flags.contains(&"ignore-case") && chars.iter().all(|c| *c == 'i');
+            if known {
+                flags.insert("ignore-case".to_string(), Some(String::new()));
+            } else if tok.as_str() != "-h" && pos.len() < literal_slots {
+                pos.push(tok.clone());
+            } else {
                 return Err(format!("unknown flag {tok}"));
             }
             i += 1;
@@ -4328,6 +4335,9 @@ fn parse_cli(args: &[String], value_flags: &[&str], bool_flags: &[&str]) -> Res<
         }
         pos.push(tok.clone());
         i += 1;
+    }
+    if pos.len() > max_pos {
+        return Err(format!("unexpected extra positional {}", pos[max_pos]));
     }
     Ok(Parsed { pos, flags })
 }
@@ -4372,6 +4382,8 @@ fn cmd_replace(args: &[String]) -> i32 {
         args,
         &["count", "hash", "expect-hash", "old", "new", "old-file", "new-file"],
         &["dry-run", "no-backup", "no-fsync"],
+        3,
+        3,
     ) {
         Ok(p) => p,
         Err(e) => return cli_fail(&e),
@@ -4441,7 +4453,7 @@ fn cmd_replace(args: &[String]) -> i32 {
 }
 
 fn cmd_glob(args: &[String]) -> i32 {
-    let parsed = match parse_cli(args, &["root"], &[]) {
+    let parsed = match parse_cli(args, &["root"], &[], 0, usize::MAX) {
         Ok(p) => p,
         Err(e) => return cli_fail(&e),
     };
@@ -4459,6 +4471,8 @@ fn cmd_regex(args: &[String]) -> i32 {
         args,
         &["count", "hash", "expect-hash"],
         &["dry-run", "no-backup", "no-fsync"],
+        3,
+        3,
     ) {
         Ok(p) => p,
         Err(e) => return cli_fail(&e),
@@ -4511,6 +4525,8 @@ fn cmd_set(args: &[String]) -> i32 {
         args,
         &["type", "hash", "expect-hash"],
         &["dry-run", "no-backup", "no-fsync"],
+        3,
+        3,
     ) {
         Ok(p) => p,
         Err(e) => return cli_fail(&e),
@@ -4563,7 +4579,7 @@ fn parse_i64_flag(parsed: &Parsed, name: &str) -> Result<Option<i64>, i32> {
 }
 
 fn cmd_read(args: &[String]) -> i32 {
-    let parsed = match parse_cli(args, &["head", "tail", "lines"], &["full"]) {
+    let parsed = match parse_cli(args, &["head", "tail", "lines"], &["full"], 1, 1) {
         Ok(p) => p,
         Err(e) => return cli_fail(&e),
     };
@@ -4589,7 +4605,7 @@ fn cmd_read(args: &[String]) -> i32 {
 }
 
 fn cmd_grep(args: &[String]) -> i32 {
-    let parsed = match parse_cli(args, &["max", "glob"], &["ignore-case", "full"]) {
+    let parsed = match parse_cli(args, &["max", "glob"], &["ignore-case", "full"], 1, usize::MAX) {
         Ok(p) => p,
         Err(e) => return cli_fail(&e),
     };
@@ -4620,7 +4636,7 @@ fn cmd_grep(args: &[String]) -> i32 {
 }
 
 fn cmd_hash(args: &[String]) -> i32 {
-    let parsed = match parse_cli(args, &[], &[]) {
+    let parsed = match parse_cli(args, &[], &[], 0, usize::MAX) {
         Ok(p) => p,
         Err(e) => return cli_fail(&e),
     };
@@ -4637,7 +4653,7 @@ fn cmd_hash(args: &[String]) -> i32 {
 }
 
 fn cmd_check(args: &[String]) -> i32 {
-    let parsed = match parse_cli(args, &[], &[]) {
+    let parsed = match parse_cli(args, &[], &[], 0, usize::MAX) {
         Ok(p) => p,
         Err(e) => return cli_fail(&e),
     };
@@ -4650,7 +4666,7 @@ fn cmd_check(args: &[String]) -> i32 {
 }
 
 fn cmd_batch(args: &[String]) -> i32 {
-    let parsed = match parse_cli(args, &["ops", "mode"], &["dry-run", "no-diff", "full"]) {
+    let parsed = match parse_cli(args, &["ops", "mode"], &["dry-run", "no-diff", "full"], 1, 1) {
         Ok(p) => p,
         Err(e) => return cli_fail(&e),
     };
@@ -4706,6 +4722,8 @@ fn cmd_write(args: &[String]) -> i32 {
         args,
         &["from", "text", "hash", "expect-hash"],
         &["no-backup", "no-fsync"],
+        1,
+        1,
     ) {
         Ok(p) => p,
         Err(e) => return cli_fail(&e),
@@ -4748,6 +4766,8 @@ fn cmd_append(args: &[String]) -> i32 {
         args,
         &["from", "text", "hash", "expect-hash"],
         &["no-backup", "no-fsync"],
+        1,
+        1,
     ) {
         Ok(p) => p,
         Err(e) => return cli_fail(&e),
@@ -4796,6 +4816,8 @@ fn cmd_toml_set(args: &[String]) -> i32 {
         args,
         &["type", "hash", "expect-hash"],
         &["dry-run", "no-backup", "no-fsync"],
+        3,
+        3,
     ) {
         Ok(p) => p,
         Err(e) => return cli_fail(&e),
@@ -4848,6 +4870,8 @@ fn cmd_env_set(args: &[String]) -> i32 {
         args,
         &["type", "hash", "expect-hash"],
         &["dry-run", "no-backup", "no-fsync"],
+        3,
+        3,
     ) {
         Ok(p) => p,
         Err(e) => return cli_fail(&e),
@@ -4899,6 +4923,8 @@ fn cmd_delete(args: &[String]) -> i32 {
         args,
         &["hash", "expect-hash"],
         &["no-backup", "no-fsync"],
+        1,
+        1,
     ) {
         Ok(p) => p,
         Err(e) => return cli_fail(&e),
@@ -4929,7 +4955,7 @@ fn cmd_delete(args: &[String]) -> i32 {
 }
 
 fn cmd_rename(args: &[String]) -> i32 {
-    let parsed = match parse_cli(args, &["hash", "expect-hash"], &["no-fsync"]) {
+    let parsed = match parse_cli(args, &["hash", "expect-hash"], &["no-fsync"], 2, 2) {
         Ok(p) => p,
         Err(e) => return cli_fail(&e),
     };
@@ -4963,7 +4989,7 @@ fn cmd_rename(args: &[String]) -> i32 {
 }
 
 fn cmd_strip_bom(args: &[String]) -> i32 {
-    let parsed = match parse_cli(args, &[], &[]) {
+    let parsed = match parse_cli(args, &[], &[], usize::MAX, usize::MAX) {
         Ok(p) => p,
         Err(e) => return cli_fail(&e),
     };

@@ -5809,7 +5809,7 @@ fn vec_contains_str(v: Vec<str>, s: str) -> bool {
     false
 }
 
-fn split_flags(args: Vec<str>, value_flags: Vec<str>, bool_flags: Vec<str>) -> (Vec<str>, Map<str, str>, Map<str, bool>) fails { Oops } {
+fn split_flags(args: Vec<str>, value_flags: Vec<str>, bool_flags: Vec<str>, literal_slots: u64, max_pos: u64) -> (Vec<str>, Map<str, str>, Map<str, bool>) fails { Oops } {
     let pos: Vec<str> = Vec.new()
     let opts: Map<str, str> = Map.new()
     let bools: Map<str, bool> = Map.new()
@@ -5857,13 +5857,26 @@ fn split_flags(args: Vec<str>, value_flags: Vec<str>, bool_flags: Vec<str>) -> (
                 i += 1u64
                 continue
             }
+            if name != "--help" && pos.len() < literal_slots {
+                pos.push(t.clone())
+                i += 1u64
+                continue
+            }
             fail Oops { msg: "unknown flag ${name}" }
         }
         if t.starts_with("-") && t != "-" {
+            if t != "-h" && pos.len() < literal_slots {
+                pos.push(t)
+                i += 1u64
+                continue
+            }
             fail Oops { msg: "unknown flag ${t}" }
         }
         pos.push(t)
         i += 1u64
+    }
+    if pos.len() > max_pos {
+        fail Oops { msg: "unexpected extra positional ${pos[max_pos]}" }
     }
     (pos, opts, bools)
 }
@@ -5911,7 +5924,7 @@ fn apply_single(op: Op) -> (FileState, u64) needs { std.sys.Fs } fails { Oops } 
 }
 
 fn h_replace(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
-    let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--count", "--hash", "--hash-prefix", "--expect-hash", "--old", "--new", "--old-file", "--new-file"], ["--dry-run", "--no-backup", "--no-fsync"])?
+    let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--count", "--hash", "--hash-prefix", "--expect-hash", "--old", "--new", "--old-file", "--new-file"], ["--dry-run", "--no-backup", "--no-fsync"], 3u64, 3u64)?
     if pos.len() == 0u64 {
         fail Oops { msg: "replace needs FILE OLD NEW" }
     }
@@ -5962,7 +5975,7 @@ fn h_replace(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { O
 }
 
 fn h_set(args: Vec<str>, kind: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
-    let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--type", "--hash", "--hash-prefix", "--expect-hash"], ["--dry-run", "--no-backup", "--no-fsync"])?
+    let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--type", "--hash", "--hash-prefix", "--expect-hash"], ["--dry-run", "--no-backup", "--no-fsync"], 3u64, 3u64)?
     if pos.len() != 3u64 {
         fail Oops { msg: "${kind} needs FILE KEY VALUE" }
     }
@@ -5991,7 +6004,7 @@ fn h_set(args: Vec<str>, kind: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fa
 }
 
 fn h_delete(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
-    let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--hash", "--hash-prefix", "--expect-hash"], ["--no-backup", "--no-fsync"])?
+    let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--hash", "--hash-prefix", "--expect-hash"], ["--no-backup", "--no-fsync"], 1u64, 1u64)?
     if pos.len() != 1u64 {
         fail Oops { msg: "delete needs FILE" }
     }
@@ -6007,7 +6020,7 @@ fn h_delete(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oo
 }
 
 fn h_rename(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
-    let (pos, opts, _bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--hash", "--hash-prefix", "--expect-hash"], [])?
+    let (pos, opts, _bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--hash", "--hash-prefix", "--expect-hash"], [], 2u64, 2u64)?
     if pos.len() != 2u64 {
         fail Oops { msg: "rename needs FROM TO" }
     }
@@ -6023,7 +6036,7 @@ fn h_rename(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oo
 }
 
 fn h_write(args: Vec<str>, kind: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
-    let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--text", "--from", "--hash", "--hash-prefix", "--expect-hash"], ["--no-backup", "--no-fsync"])?
+    let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--text", "--from", "--hash", "--hash-prefix", "--expect-hash"], ["--no-backup", "--no-fsync"], 2u64, 2u64)?
     if pos.len() == 0u64 {
         fail Oops { msg: "${kind} needs FILE" }
     }
@@ -6063,7 +6076,7 @@ fn h_write(args: Vec<str>, kind: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
 }
 
 fn h_read(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
-    let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--head", "--tail", "--lines"], ["--full"])?
+    let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--head", "--tail", "--lines"], ["--full"], 1u64, 1u64)?
     if pos.len() != 1u64 {
         fail Oops { msg: "read needs FILE" }
     }
@@ -6104,7 +6117,7 @@ fn h_read(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops
 }
 
 fn h_regex(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
-    let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--count", "--hash", "--hash-prefix", "--expect-hash", "--pattern", "--new", "--repl"], ["--dry-run", "--no-backup", "--no-fsync"])?
+    let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--count", "--hash", "--hash-prefix", "--expect-hash", "--pattern", "--new", "--repl"], ["--dry-run", "--no-backup", "--no-fsync"], 3u64, 3u64)?
     if pos.len() == 0u64 {
         fail Oops { msg: "regex needs FILE PATTERN REPL" }
     }
@@ -6162,7 +6175,8 @@ fn h_regex(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oop
 }
 
 fn h_glob(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
-    let (pos, opts, _bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--root"], [])?
+    let nargs: u64 = args.len()
+    let (pos, opts, _bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--root"], [], 0u64, nargs)?
     if pos.len() == 0u64 {
         fail Oops { msg: "glob needs PATTERN..." }
     }
@@ -6182,7 +6196,8 @@ fn h_glob(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops
 }
 
 fn h_grep(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
-    let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--max", "--max-matches", "--glob"], ["-i", "--ignore-case", "--case-insensitive", "--full"])?
+    let nargs: u64 = args.len()
+    let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--max", "--max-matches", "--glob"], ["-i", "--ignore-case", "--case-insensitive", "--full"], 1u64, nargs)?
     if pos.len() < 2u64 {
         fail Oops { msg: "grep needs PATTERN FILE..." }
     }
@@ -6220,7 +6235,8 @@ fn h_grep(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops
 }
 
 fn h_hash(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
-    let (pos, _opts, _bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, [], [])?
+    let nargs: u64 = args.len()
+    let (pos, _opts, _bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, [], [], 0u64, nargs)?
     if pos.len() == 0u64 {
         fail Oops { msg: "hash needs FILE..." }
     }
@@ -6230,7 +6246,8 @@ fn h_hash(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops
 }
 
 fn h_check(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
-    let (pos, _opts, _bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, [], [])?
+    let nargs: u64 = args.len()
+    let (pos, _opts, _bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, [], [], 0u64, nargs)?
     if pos.len() == 0u64 {
         fail Oops { msg: "check needs FILE..." }
     }
@@ -6242,7 +6259,8 @@ fn h_check(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oop
 }
 
 fn h_strip(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
-    let (pos, _opts, _bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, [], [])?
+    let nargs: u64 = args.len()
+    let (pos, _opts, _bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, [], [], nargs, nargs)?
     if pos.len() == 0u64 {
         fail Oops { msg: "strip-bom needs FILE..." }
     }
@@ -6254,7 +6272,7 @@ fn h_strip(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oop
 }
 
 fn h_batch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Oops } {
-    let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--ops", "--mode", "--hash", "--hash-prefix", "--expect-hash"], ["--dry-run", "--no-backup", "--no-fsync", "--no-diff", "--full"])?
+    let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--ops", "--mode", "--hash", "--hash-prefix", "--expect-hash"], ["--dry-run", "--no-backup", "--no-fsync", "--no-diff", "--full"], 1u64, 1u64)?
     let cli: BatchCli = BatchCli {}
     cli.ops_source = match map_get_str(opts, "--ops") {
         .Some(s) => s,

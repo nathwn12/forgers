@@ -5482,7 +5482,7 @@ func (p *parsedArgs) expectHash() string {
 	return s
 }
 
-func parseArgs(args []string, specs []flagSpec) *parsedArgs {
+func parseArgs(args []string, specs []flagSpec, literalSlots int) *parsedArgs {
 	p := &parsedArgs{vals: map[string]string{}, valPresent: map[string]bool{}, bools: map[string]bool{}}
 	byLong := map[string]flagSpec{}
 	byShort := map[byte]flagSpec{}
@@ -5544,10 +5544,20 @@ func parseArgs(args []string, specs []flagSpec) *parsedArgs {
 				return p
 			}
 			if rerr == "unknown" {
+				if len(p.pos) < literalSlots {
+					p.pos = append(p.pos, tok)
+					i++
+					continue
+				}
 				p.errMsg = "unrecognized arguments: " + tok
 				return p
 			}
 			if rerr != "" {
+				if len(p.pos) < literalSlots {
+					p.pos = append(p.pos, tok)
+					i++
+					continue
+				}
 				p.errMsg = rerr
 				return p
 			}
@@ -5571,6 +5581,31 @@ func parseArgs(args []string, specs []flagSpec) *parsedArgs {
 			continue
 		}
 		if strings.HasPrefix(tok, "-") && tok != "-" && len(tok) >= 2 {
+			if len(p.pos) < literalSlots {
+				unknownShort := false
+				charsPre := tok[1:]
+				for ciPre := 0; ciPre < len(charsPre); ciPre++ {
+					chPre := charsPre[ciPre]
+					if chPre == 'h' {
+						if _, okPre := byShort['h']; !okPre {
+							break
+						}
+					}
+					spPre, okPre2 := byShort[chPre]
+					if !okPre2 {
+						unknownShort = true
+						break
+					}
+					if spPre.TakesValue {
+						break
+					}
+				}
+				if unknownShort {
+					p.pos = append(p.pos, tok)
+					i++
+					continue
+				}
+			}
 			chars := tok[1:]
 			consumedNext := false
 			failed := false
@@ -6474,7 +6509,19 @@ func run(argv []string) int {
 	default:
 		return usageErr(fmt.Sprintf("argument op: invalid choice: '%s' (choose from 'strip-bom', 'write', 'append', 'replace', 'json-set', 'batch', 'check', 'read', 'grep', 'hash', 'exec', 'serve', 'toml-set', 'env-set', 'delete', 'rename', 'glob', 'regex')", cmd))
 	}
-	p := parseArgs(rest, specs)
+	// v6.1 arity-literal slots per subcommand (see SPEC.md Flag-collision fix).
+	literalSlots := 0
+	switch cmd {
+	case "strip-bom":
+		literalSlots = 1 << 30
+	case "write", "append", "delete", "read", "batch", "grep":
+		literalSlots = 1
+	case "rename":
+		literalSlots = 2
+	case "replace", "json-set", "set", "toml-set", "env-set", "regex":
+		literalSlots = 3
+	}
+	p := parseArgs(rest, specs, literalSlots)
 	if p.help {
 		fmt.Print(usageText)
 		return 0
