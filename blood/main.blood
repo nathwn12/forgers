@@ -487,6 +487,183 @@ fn str_has_feff_bom(text: str) -> bool {
     b.len() >= 3u64 && b[0u64] == 0xEFu8 && b[1u64] == 0xBBu8 && b[2u64] == 0xBFu8
 }
 
+// ---- cross-process target locks ----
+// Serialize read-modify-write per target path across processes.
+// One sidecar file %TEMP%\forgers-locks\spans.lock carries 1-byte OS byte-range
+// locks (std.sys.Fs.lock RangeExclusive -> LockFileEx). Each target path maps to
+// an 8-byte-aligned offset derived from the SHA-256 of its lowercased normalized
+// absolute path. One shared handle can hold many ranges, so a 50-file batch pays
+// one open instead of 50. RangeExclusive reports WouldBlock rather than blocking
+// on this platform, so lock_range retries with a 1ms sleep. Locks die with the
+// handle or process; the lock file is never deleted. Keys are per path (symlink
+// and hardlink aliases of one inode are distinct keys).
+
+fn lock_dir_from_env() -> str needs { std.sys.Env } {
+    let base: str = ""
+    for n in ["TEMP", "TMP", "TMPDIR"] {
+        if base.len() == 0u64 {
+            match std.sys.Env.var_non_empty(n) {
+                .Some(v) => {
+                    if v.len() > 0u64 { base = v.clone() }
+                },
+                .None => (),
+            }
+        }
+    }
+    if base.len() == 0u64 { base = ".".clone() }
+    let bl: u64 = base.len()
+    if bl > 1u64 {
+        let bb: [u8] = base
+        if bb[bl - 1u64] == 92u8 || bb[bl - 1u64] == 47u8 {
+            base = base[0..bl - 1u64].clone()
+        }
+    }
+    base
+}
+
+fn path_is_abs(p: str) -> bool {
+    let b: [u8] = p
+    if b.len() >= 2u64 && b[1] == 58u8 { return true }
+    if b.len() >= 1u64 && (b[0] == 92u8 || b[0] == 47u8) { return true }
+    false
+}
+
+// Lexical Windows path normalization: unify separators, drop "." segments and
+// redundant separators, fold "..". std.path.normalize is POSIX-flavored and
+// leaves backslash paths untouched, and std.path.resolve is ~0.4ms per path.
+fn win_norm_path(p: str) -> str {
+    let b: [u8] = p
+    let n: u64 = b.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    if n >= 2u64 && b[1] == 58u8 {
+        out.push_byte(b[0])
+        out.push_byte(58u8)
+        i = 2u64
+        if i < n && (b[i] == 92u8 || b[i] == 47u8) {
+            out.push_byte(92u8)
+            i = i + 1u64
+        }
+    } else if n >= 1u64 && (b[0] == 92u8 || b[0] == 47u8) {
+        out.push_byte(92u8)
+        i = 1u64
+    }
+    let segs: Vec<str> = Vec.new()
+    while i < n {
+        while i < n && (b[i] == 92u8 || b[i] == 47u8) { i = i + 1u64 }
+        let s: u64 = i
+        while i < n && b[i] != 92u8 && b[i] != 47u8 { i = i + 1u64 }
+        if i > s {
+            let seg: str = std.text.from_utf8_lossy(b[s..i])
+            if seg == "." {
+                ()
+            } else if seg == ".." {
+                if segs.len() > 0u64 { segs.truncate(segs.len() - 1u64) }
+            } else {
+                segs.push(seg)
+            }
+        }
+    }
+    let j: u64 = 0u64
+    while j < segs.len() {
+        if j > 0u64 { out.push_byte(92u8) }
+        let sb: [u8] = segs[j].clone()
+        for c in sb { out.push_byte(c) }
+        j = j + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn lock_key_of(target: str, ldir: LockCtx) -> str needs { std.sys.Fs } {
+    let joined: str = if path_is_abs(target.clone()) {
+        target.clone()
+    } else {
+        let base: str = if ldir.cwd.len() > 0u64 {
+            ldir.cwd.clone()
+        } else {
+            match (try std.path.resolve(".")) {
+                .Ok(r) => r,
+                .Err(_) => ".".clone(),
+            }
+        }
+        "${base}\\${target}"
+    }
+    ascii_lower(win_norm_path(joined))
+}
+
+struct LockCtx {
+    dir: str,
+    cwd: str,
+}
+
+fn lock_ctx_init(dir: str) -> LockCtx {
+    // No syscalls here: cwd is resolved lazily only when a target path is
+    // relative, and lock_open creates the lock directory on first use.
+    LockCtx { dir: dir.clone(), cwd: "" }
+}
+
+fn lock_ctx_with_cwd(ldir: LockCtx) -> LockCtx needs { std.sys.Fs } {
+    let cwd: str = match (try std.path.resolve(".")) {
+        .Ok(r) => r,
+        .Err(_) => ".".clone(),
+    }
+    LockCtx { dir: ldir.dir.clone(), cwd: cwd }
+}
+
+fn lock_offset_of(key: str) -> u64 {
+    let kb: [u8] = key
+    let h: [u8; 32] = std.crypto.sha256(kb)
+    let v: u64 = 0u64
+    for i in 0..7u64 {
+        v = (v << 8u64) | h[i].to_u64()
+    }
+    (v << 3u64) | 8u64
+}
+
+fn lock_open(ldir: LockCtx) -> std.os.Fd needs { std.sys.Fs } fails { Oops } {
+    let lp: str = "${ldir.dir}\\forgers-locks\\spans.lock"
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(lp.clone(), std.sys.OpenHow.ReadWriteCreate)
+    match opened {
+        .Ok(f) => f,
+        .Err(_) => {
+            let dir: str = "${ldir.dir}\\forgers-locks"
+            match (try std.sys.Fs.make_dir_all(dir.clone())) {
+                .Ok(_) => (),
+                .Err(e) => {
+                    if !exists_b(dir.clone()) {
+                        fail Oops { msg: "lock dir ${dir}: $e" }
+                    }
+                },
+            }
+            match (try std.sys.Fs.open(lp, std.sys.OpenHow.ReadWriteCreate)) {
+                .Ok(f2) => f2,
+                .Err(e2) => fail Oops { msg: "lock open: $e2" },
+            }
+        },
+    }
+}
+
+fn lock_range(fd: std.os.Fd, key: str) -> () needs { std.sys.Fs, std.sys.Clock } fails { Oops } {
+    let off: u64 = lock_offset_of(key)
+    let done: bool = false
+    while !done {
+        match (try std.sys.Fs.lock(fd, std.os.FlockMode.RangeExclusive { start: off, len: 1u64 })) {
+            .Ok(_) => done = true,
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock {
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                } else {
+                    fail Oops { msg: "lock: ${e}" }
+                }
+            },
+        }
+    }
+}
+
+fn lock_close(move fd: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move fd)
+}
+
 fn write_atomic(path: str, text: str, backup: bool, sync: bool, enc: EncKind, orig_raw: Vec<u8>, has_orig: bool) -> () needs { std.sys.Fs } fails { Oops } {
     let enc_owned: Vec<u8> = if enc is EncKind.Utf8 { Vec.new() } else { encode_text(text, enc)? }
     let data: [u8] = if enc is EncKind.Utf8 {
@@ -2674,37 +2851,58 @@ fn apply_to_state(mut st: FileState, op: Op) -> u64 needs { std.sys.Fs } fails {
     found
 }
 
-fn core_file_op(op: Op) -> str needs { std.sys.Fs } fails { Oops } {
+fn core_file_op_delren(op: Op, path: str, to_s: str, kind: str) -> str needs { std.sys.Fs } fails { Oops } {
+    let states: Map<str, FileState> = Map.new()
+    let order: Vec<str> = Vec.new()
+    let actions: Vec<BatchAction> = Vec.new()
+    let cli: BatchCli = BatchCli {}
+    let was_backup: bool = op.backup
+    match (try batch_apply_one(mut states, mut order, mut actions, cli, op.clone())) {
+        .Ok(_) => (),
+        .Err(e) => fail Oops { msg: "${e.msg}; file untouched" },
+    }
+    execute_actions(actions)?
+    if kind == "delete" {
+        if was_backup {
+            "deleted ${path} (backup at ${path}.pre-edit.bak)"
+        } else {
+            "deleted ${path}"
+        }
+    } else {
+        "renamed ${path} -> ${to_s}"
+    }
+}
+
+fn core_file_op(op: Op, ldir: LockCtx) -> str needs { std.sys.Fs, std.sys.Clock } fails { Oops } {
     let kind: str = if op.kind == "set" { "json-set" } else { op.kind.clone() }
     let path: str = if op.path.len() > 0u64 { op.path.clone() } else if kind == "rename" && op.from_file.len() > 0u64 { op.from_file.clone() } else { op.path.clone() }
     if path.len() == 0u64 {
         fail Oops { msg: "${kind}: missing file/path" }
     }
     if kind == "delete" || kind == "rename" {
-        let states: Map<str, FileState> = Map.new()
-        let order: Vec<str> = Vec.new()
-        let actions: Vec<BatchAction> = Vec.new()
-        let cli: BatchCli = BatchCli {}
-        let was_backup: bool = op.backup
         let to_s: str = op.to_path.clone()
-        match (try batch_apply_one(mut states, mut order, mut actions, cli, op.clone())) {
-            .Ok(_) => (),
-            .Err(e) => fail Oops { msg: "${e.msg}; file untouched" },
-        }
-        execute_actions(actions)?
-        if kind == "delete" {
-            if was_backup {
-                "deleted ${path} (backup at ${path}.pre-edit.bak)"
-            } else {
-                "deleted ${path}"
-            }
+        let has_to: bool = kind == "rename" && to_s.len() > 0u64
+        let lk: std.os.Fd = lock_open(ldir.clone())?
+        defer lock_close(move lk)
+        let k1: str = lock_key_of(path.clone(), ldir.clone())
+        let k2: str = if has_to { lock_key_of(to_s.clone(), ldir.clone()) } else { "".clone() }
+        if has_to && k2 < k1 {
+            lock_range(lk, k2.clone())?
+            lock_range(lk, k1.clone())?
         } else {
-            "renamed ${path} -> ${to_s}"
+            lock_range(lk, k1.clone())?
+            if has_to {
+                lock_range(lk, k2.clone())?
+            }
         }
-    } else {
-        let st: FileState = state_for(path)?
-        let found: u64 = apply_to_state(mut st, op)?
-        write_atomic(st.path, st.current, st.backup, st.sync, st.enc, st.orig_raw, st.existed)?
+        return core_file_op_delren(op, path, to_s, kind)?
+    }
+    let lk: std.os.Fd = lock_open(ldir.clone())?
+    defer lock_close(move lk)
+    lock_range(lk, lock_key_of(path.clone(), ldir.clone()))?
+    let st: FileState = state_for(path)?
+    let found: u64 = apply_to_state(mut st, op)?
+    write_atomic(st.path, st.current, st.backup, st.sync, st.enc, st.orig_raw, st.existed)?
     if kind == "write" {
         let bytes: Vec<u8> = encode_text(st.current, st.enc)?
         "written ${st.path} (${bytes.len()} bytes)"
@@ -2714,7 +2912,6 @@ fn core_file_op(op: Op) -> str needs { std.sys.Fs } fails { Oops } {
         "${found} replacement(s) in ${st.path}"
     } else {
         "set ${op.key} in ${st.path}"
-    }
     }
 }
 
@@ -6316,7 +6513,7 @@ fn parallel_write(changed: Vec<FileState>) -> bool needs { std.sys.Fs, std.tasks
     !failed.load(std.sync.Ordering.Acquire)
 }
 
-fn do_batch(cli: BatchCli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Oops } {
+fn do_batch(cli: BatchCli, ldir: LockCtx) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { Oops } {
     let raw_text: str = if cli.ops_source == "-" {
         let b: Vec<u8> = read_all_stdin()?
         let d: Decoded = decode_raw(b, "batch payload")?
@@ -6393,13 +6590,81 @@ fn do_batch(cli: BatchCli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Ta
     } else {
         fail Oops { msg: "batch: payload must be an object {mode,dry_run,ops} or a list of ops" }
     }
+    let keys: Vec<str> = Vec.new()
+    let parsed: Vec<Op> = Vec.new()
+    let need_cwd: bool = false
+    for opv in ops_list {
+        let cop: Op = op_from_json(opv)
+        let ckind: str = if cop.kind == "set" { "json-set" } else { cop.kind.clone() }
+        let cpath: str = if cop.path.len() > 0u64 { cop.path.clone() } else { cli.default_file.clone() }
+        let cp: str = cpath
+        if cp.len() == 0u64 && ckind == "rename" && cop.from_file.len() > 0u64 {
+            cp = cop.from_file.clone()
+        }
+        if cp.len() > 0u64 && !path_is_abs(cp.clone()) { need_cwd = true }
+        if ckind == "rename" && cop.to_path.len() > 0u64 && !path_is_abs(cop.to_path.clone()) { need_cwd = true }
+        parsed.push(cop)
+    }
+    let lctx: LockCtx = if need_cwd { lock_ctx_with_cwd(ldir.clone()) } else { ldir.clone() }
+    for cop0 in parsed.clone() {
+        let cop: Op = cop0.clone()
+        let ckind: str = if cop.kind == "set" { "json-set" } else { cop.kind.clone() }
+        let cpath: str = if cop.path.len() > 0u64 { cop.path.clone() } else { cli.default_file.clone() }
+        let cp: str = cpath
+        if cp.len() == 0u64 && ckind == "rename" && cop.from_file.len() > 0u64 {
+            cp = cop.from_file.clone()
+        }
+        if cp.len() > 0u64 {
+            let k: str = lock_key_of(cp.clone(), lctx.clone())
+            if !keys.contains(k.clone()) { keys.push(k.clone()) }
+        }
+        if ckind == "rename" && cop.to_path.len() > 0u64 {
+            let k2: str = lock_key_of(cop.to_path.clone(), lctx.clone())
+            if !keys.contains(k2.clone()) { keys.push(k2.clone()) }
+        }
+    }
+    keys.sort()
+    let run: BatchRun = BatchRun {
+        cli: cli.clone(),
+        mode: mode,
+        dry_run: dry_run,
+        diff_enabled: diff_enabled,
+        full_diff: full_diff,
+        ops: parsed,
+        keys: keys,
+    }
+    let lk: std.os.Fd = lock_open(ldir.clone())?
+    defer lock_close(move lk)
+    for k0 in run.keys.clone() {
+        let k: str = k0.clone()
+        lock_range(lk, k)?
+    }
+    do_batch_run(run)?
+}
+
+struct BatchRun {
+    cli: BatchCli,
+    mode: str,
+    dry_run: bool,
+    diff_enabled: bool,
+    full_diff: bool,
+    ops: Vec<Op>,
+    keys: Vec<str>,
+}
+
+fn do_batch_run(run: BatchRun) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Oops } {
+    let mode: str = run.mode.clone()
+    let dry_run: bool = run.dry_run
+    let diff_enabled: bool = run.diff_enabled
+    let full_diff: bool = run.full_diff
     let states: Map<str, FileState> = Map.new()
     let order: Vec<str> = Vec.new()
     let actions: Vec<BatchAction> = Vec.new()
     let idx: u64 = 0u64
-    for opv in ops_list {
-        let op: Op = op_from_json(opv)
-        match (try batch_apply_one(mut states, mut order, mut actions, cli, move op)) {
+    let cli_all: BatchCli = run.cli.clone()
+    for op0 in run.ops {
+        let op: Op = op0.clone()
+        match (try batch_apply_one(mut states, mut order, mut actions, cli_all.clone(), move op)) {
             .Ok(_) => (),
             .Err(e) => fail Oops { msg: "batch op ${idx} (index ${idx}) failed: ${e.msg}; nothing written" },
         }
@@ -6713,21 +6978,29 @@ fn serve_read(op: Op, cache: std.sync.Mutex<Vec<ReadEntry>>) -> str needs { std.
     out
 }
 
-fn strip_bom_lines(files: Vec<str>) -> str needs { std.sys.Fs } fails { Oops } {
+fn strip_bom_one(p: str, ldir: LockCtx) -> (bool, str) needs { std.sys.Fs, std.sys.Clock } fails { Oops } {
+    let lk: std.os.Fd = lock_open(ldir.clone())?
+    defer lock_close(move lk)
+    lock_range(lk, lock_key_of(p.clone(), ldir.clone()))?
+    let raw: Vec<u8> = rd_bytes(p)?
+    if has_any_bom(raw) {
+        let dec: Decoded = decode_raw(raw, p)?
+        write_atomic(p, dec.text, false, true, EncKind.Utf8, raw.clone(), true)?
+        (true, "${p}: BOM stripped")
+    } else {
+        (false, "${p}: no BOM")
+    }
+}
+
+fn strip_bom_lines(files: Vec<str>, ldir: LockCtx) -> str needs { std.sys.Fs, std.sys.Clock } fails { Oops } {
     let out: str = ""
     let first: bool = true
     for p0 in files {
         let p: str = p0.clone()
-        let raw: Vec<u8> = rd_bytes(p)?
+        let (_had, line): (bool, str) = strip_bom_one(p, ldir.clone())?
         if !first { out.push("\n") }
         first = false
-        if has_any_bom(raw) {
-            let dec: Decoded = decode_raw(raw, p)?
-            write_atomic(p, dec.text, false, true, EncKind.Utf8, raw.clone(), true)?
-            out.push("${p}: BOM stripped")
-        } else {
-            out.push("${p}: no BOM")
-        }
+        out.push(line)
     }
     out
 }
@@ -6743,7 +7016,7 @@ fn serve_regex_dry(op: Op) -> str needs { std.sys.Fs } fails { Oops } {
     unified_diff(path.clone(), st2.orig_text.clone(), st2.current.clone(), op.full)
 }
 
-fn execute_op(op: Op, cache: std.sync.Mutex<Vec<ReadEntry>>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Oops } {
+fn execute_op(op: Op, cache: std.sync.Mutex<Vec<ReadEntry>>, ldir: LockCtx) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Oops } {
     let kind: str = if op.kind == "set" { "json-set" } else { op.kind.clone() }
     if kind == "ping" { return "pong" }
     if kind == "echo" { return op.echo_text.clone() }
@@ -6751,7 +7024,7 @@ fn execute_op(op: Op, cache: std.sync.Mutex<Vec<ReadEntry>>) -> str needs { std.
         return serve_regex_dry(op)?
     }
     if kind == "replace" || kind == "regex" || kind == "json-set" || kind == "write" || kind == "append" || kind == "toml-set" || kind == "env-set" || kind == "delete" || kind == "rename" {
-        let r: str = core_file_op(op)?
+        let r: str = core_file_op(op, ldir.clone())?
         cache_drop_path(cache, op.path.clone())
         if op.to_path.len() > 0u64 { cache_drop_path(cache, op.to_path.clone()) }
         if op.from_file.len() > 0u64 { cache_drop_path(cache, op.from_file.clone()) }
@@ -6800,7 +7073,7 @@ fn execute_op(op: Op, cache: std.sync.Mutex<Vec<ReadEntry>>) -> str needs { std.
         return core_run(op)?
     }
     if kind == "strip-bom" {
-        return strip_bom_lines(op.files)?
+        return strip_bom_lines(op.files, ldir.clone())?
     }
     fail Oops { msg: "unknown op '${kind}'" }
 }
@@ -6828,7 +7101,7 @@ fn err_resp(idv: std.json.Value, msg: str, ms: u64) -> str {
     ob.finish().encode()
 }
 
-fn handle_parsed(v: std.json.Value, t0: u64, cache: std.sync.Mutex<Vec<ReadEntry>>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn handle_parsed(v: std.json.Value, t0: u64, cache: std.sync.Mutex<Vec<ReadEntry>>, ldir: LockCtx) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let idv: std.json.Value = match jfield(v, "id") {
         .Some(x) => x,
         .None => std.json.Value.Null,
@@ -6845,7 +7118,7 @@ fn handle_parsed(v: std.json.Value, t0: u64, cache: std.sync.Mutex<Vec<ReadEntry
         .None => (),
     }
     let op: Op = op_from_json(v)
-    match (try execute_op(op, cache)) {
+    match (try execute_op(op, cache, ldir.clone())) {
         .Ok(out) => ok_resp(idv, out, ms_since(t0)),
         .Err(e) => err_resp(idv, "OpError: ${e.msg}", ms_since(t0)),
     }
@@ -6869,10 +7142,10 @@ fn parse_request(line: Vec<u8>) -> Result<std.json.Value, str> {
     }
 }
 
-fn handle_line(line: Vec<u8>, cache: std.sync.Mutex<Vec<ReadEntry>>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn handle_line(line: Vec<u8>, cache: std.sync.Mutex<Vec<ReadEntry>>, ldir: LockCtx) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let t0: u64 = std.sys.Clock.now()
     match parse_request(line) {
-        .Ok(v) => handle_parsed(v, t0, cache),
+        .Ok(v) => handle_parsed(v, t0, cache, ldir.clone()),
         .Err(m) => {
             if m.len() == 0u64 { "" } else { err_resp(std.json.Value.Null, m, ms_since(t0)) }
         },
@@ -6900,7 +7173,7 @@ fn emit_locked(s: str, emit_lock: std.sync.Mutex<u64>) needs { std.sys.Stdio } {
     emit_lock.with { mut g => emit_line(s) }
 }
 
-fn route_line(move line: Vec<u8>, work: std.sync.Channel<Vec<u8>>, cache: std.sync.Mutex<Vec<ReadEntry>>, pending: std.sync.Atomic<u64>, emit_lock: std.sync.Mutex<u64>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+fn route_line(move line: Vec<u8>, work: std.sync.Channel<Vec<u8>>, cache: std.sync.Mutex<Vec<ReadEntry>>, pending: std.sync.Atomic<u64>, emit_lock: std.sync.Mutex<u64>, ldir: LockCtx) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
     let t0: u64 = std.sys.Clock.now()
     match parse_request(line) {
         .Ok(v) => {
@@ -6908,7 +7181,7 @@ fn route_line(move line: Vec<u8>, work: std.sync.Channel<Vec<u8>>, cache: std.sy
                 let _ = pending.fetch_add(1u64, std.sync.Ordering.SeqCst)
                 let _ = work.send(move line)
             } else {
-                let r: str = handle_parsed(v, t0, cache)
+                let r: str = handle_parsed(v, t0, cache, ldir.clone())
                 if r.len() > 0u64 {
                     emit_locked(r, emit_lock)
                 }
@@ -6925,7 +7198,7 @@ fn route_line(move line: Vec<u8>, work: std.sync.Channel<Vec<u8>>, cache: std.sy
 // The reader task handles synchronous requests inline (no leader polling
 // delay) and dispatches async requests to the worker pool, which blocks
 // on recv and emits under emit_lock as results arrive.
-fn reader_loop(work: std.sync.Channel<Vec<u8>>, cache: std.sync.Mutex<Vec<ReadEntry>>, pending: std.sync.Atomic<u64>, emit_lock: std.sync.Mutex<u64>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+fn reader_loop(work: std.sync.Channel<Vec<u8>>, cache: std.sync.Mutex<Vec<ReadEntry>>, pending: std.sync.Atomic<u64>, emit_lock: std.sync.Mutex<u64>, ldir: LockCtx) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     loop {
         let n: u64 = match (try std.sys.Stdio.read_in(mut buf)) {
@@ -6937,21 +7210,21 @@ fn reader_loop(work: std.sync.Channel<Vec<u8>>, cache: std.sync.Mutex<Vec<ReadEn
             let at: u64 = std.bytes.find_byte(buf.view_of(), 0u64, buf.len(), 10u8)
             if at >= buf.len() { break }
             let line: Vec<u8> = buf.view_of()[0..at].to_vec()
-            route_line(move line, work, cache, pending, emit_lock)
+            route_line(move line, work, cache, pending, emit_lock, ldir.clone())
             buf.consume(at + 1u64)
         }
     }
     if buf.len() > 0u64 {
         let rest: Vec<u8> = buf.view_of().to_vec()
-        route_line(move rest, work, cache, pending, emit_lock)
+        route_line(move rest, work, cache, pending, emit_lock, ldir.clone())
     }
 }
 
-fn worker_loop(work: std.sync.Channel<Vec<u8>>, cache: std.sync.Mutex<Vec<ReadEntry>>, pending: std.sync.Atomic<u64>, emit_lock: std.sync.Mutex<u64>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+fn worker_loop(work: std.sync.Channel<Vec<u8>>, cache: std.sync.Mutex<Vec<ReadEntry>>, pending: std.sync.Atomic<u64>, emit_lock: std.sync.Mutex<u64>, ldir: LockCtx) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
     loop {
         match (try work.recv()) {
             .Ok(line) => {
-                let r: str = handle_line(line, cache)
+                let r: str = handle_line(line, cache, ldir.clone())
                 if r.len() > 0u64 {
                     emit_locked(r, emit_lock)
                 }
@@ -6962,17 +7235,17 @@ fn worker_loop(work: std.sync.Channel<Vec<u8>>, cache: std.sync.Mutex<Vec<ReadEn
     }
 }
 
-fn do_serve() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+fn do_serve(ldir: LockCtx) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let work: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(128u64)
     let pending: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let cache: std.sync.Mutex<Vec<ReadEntry>> = std.sync.Mutex.new(Vec.new())
     let emit_lock: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
     scope {
-        let rd = fork { reader_loop(work, cache, pending, emit_lock) }
-        let w1 = fork { worker_loop(work, cache, pending, emit_lock) }
-        let w2 = fork { worker_loop(work, cache, pending, emit_lock) }
-        let w3 = fork { worker_loop(work, cache, pending, emit_lock) }
-        let w4 = fork { worker_loop(work, cache, pending, emit_lock) }
+        let rd = fork { reader_loop(work, cache, pending, emit_lock, ldir.clone()) }
+        let w1 = fork { worker_loop(work, cache, pending, emit_lock, ldir.clone()) }
+        let w2 = fork { worker_loop(work, cache, pending, emit_lock, ldir.clone()) }
+        let w3 = fork { worker_loop(work, cache, pending, emit_lock, ldir.clone()) }
+        let w4 = fork { worker_loop(work, cache, pending, emit_lock, ldir.clone()) }
         rd.join_ok()
         let deadline: u64 = std.sys.Clock.now() + 30000000000u64
         while pending.load(std.sync.Ordering.Acquire) > 0u64 && std.sys.Clock.now() < deadline {
@@ -7129,7 +7402,7 @@ fn apply_single(op: Op) -> (FileState, u64) needs { std.sys.Fs } fails { Oops } 
     apply_single_opt(op, true)?
 }
 
-fn h_replace(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
+fn h_replace(args: Vec<str>, ldir: LockCtx) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Oops } {
     let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--count", "--hash", "--hash-prefix", "--expect-hash", "--old", "--new", "--old-file", "--new-file"], ["--dry-run", "--no-backup", "--no-fsync"], 3u64, 3u64)?
     if pos.len() == 0u64 {
         fail Oops { msg: "replace needs FILE OLD NEW" }
@@ -7171,6 +7444,9 @@ fn h_replace(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { O
     op.backup = !map_has_bool(bools, "--no-backup")
     op.sync = !map_has_bool(bools, "--no-fsync")
     op.count_only = map_has_bool(bools, "--dry-run")
+    let lk: std.os.Fd = lock_open(ldir.clone())?
+    defer lock_close(move lk)
+    lock_range(lk, lock_key_of(op.path.clone(), ldir.clone()))?
     let (st, found): (FileState, u64) = apply_single_opt(op, false)?
     if map_has_bool(bools, "--dry-run") {
         out_str("${op.path}: dry-run OK, ${found} replacement(s) would apply\n")
@@ -7181,7 +7457,7 @@ fn h_replace(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { O
     0u8
 }
 
-fn h_set(args: Vec<str>, kind: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
+fn h_set(args: Vec<str>, kind: str, ldir: LockCtx) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Oops } {
     let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--type", "--hash", "--hash-prefix", "--expect-hash"], ["--dry-run", "--no-backup", "--no-fsync"], 3u64, 3u64)?
     if pos.len() != 3u64 {
         fail Oops { msg: "${kind} needs FILE KEY VALUE" }
@@ -7200,6 +7476,9 @@ fn h_set(args: Vec<str>, kind: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fa
     op.hash_prefix = hash_from_opts(opts)
     op.backup = !map_has_bool(bools, "--no-backup")
     op.sync = !map_has_bool(bools, "--no-fsync")
+    let lk: std.os.Fd = lock_open(ldir.clone())?
+    defer lock_close(move lk)
+    lock_range(lk, lock_key_of(op.path.clone(), ldir.clone()))?
     let (st, _found): (FileState, u64) = apply_single(op)?
     if map_has_bool(bools, "--dry-run") {
         out_str("${op.path}: dry-run OK, would set ${op.key}\n")
@@ -7210,7 +7489,7 @@ fn h_set(args: Vec<str>, kind: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fa
     0u8
 }
 
-fn h_delete(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
+fn h_delete(args: Vec<str>, ldir: LockCtx) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Oops } {
     let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--hash", "--hash-prefix", "--expect-hash"], ["--no-backup", "--no-fsync"], 1u64, 1u64)?
     if pos.len() != 1u64 {
         fail Oops { msg: "delete needs FILE" }
@@ -7221,12 +7500,12 @@ fn h_delete(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oo
     op.hash_prefix = hash_from_opts(opts)
     op.backup = !map_has_bool(bools, "--no-backup")
     op.sync = !map_has_bool(bools, "--no-fsync")
-    let out: str = core_file_op(op)?
+    let out: str = core_file_op(op, ldir.clone())?
     out_str("${out}\n")
     0u8
 }
 
-fn h_rename(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
+fn h_rename(args: Vec<str>, ldir: LockCtx) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Oops } {
     let (pos, opts, _bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--hash", "--hash-prefix", "--expect-hash"], [], 2u64, 2u64)?
     if pos.len() != 2u64 {
         fail Oops { msg: "rename needs FROM TO" }
@@ -7237,12 +7516,12 @@ fn h_rename(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oo
     op.to_path = pos[1u64].clone()
     op.has_to_path = true
     op.hash_prefix = hash_from_opts(opts)
-    let out: str = core_file_op(op)?
+    let out: str = core_file_op(op, ldir.clone())?
     out_str("${out}\n")
     0u8
 }
 
-fn h_write(args: Vec<str>, kind: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
+fn h_write(args: Vec<str>, kind: str, ldir: LockCtx) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Oops } {
     let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--text", "--from", "--hash", "--hash-prefix", "--expect-hash"], ["--no-backup", "--no-fsync"], 2u64, 2u64)?
     if pos.len() == 0u64 {
         fail Oops { msg: "${kind} needs FILE" }
@@ -7270,6 +7549,9 @@ fn h_write(args: Vec<str>, kind: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
     op.backup = !map_has_bool(bools, "--no-backup")
     op.sync = !map_has_bool(bools, "--no-fsync")
     let src: str = op_text(op)?
+    let lk: std.os.Fd = lock_open(ldir.clone())?
+    defer lock_close(move lk)
+    lock_range(lk, lock_key_of(op.path.clone(), ldir.clone()))?
     let (st, _found): (FileState, u64) = apply_single_opt(op, false)?
     write_atomic(st.path, st.current, st.backup, st.sync, st.enc, st.orig_raw, st.existed)?
     if kind == "write" {
@@ -7328,7 +7610,7 @@ fn h_read(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops
     0u8
 }
 
-fn h_regex(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
+fn h_regex(args: Vec<str>, ldir: LockCtx) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Oops } {
     let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--count", "--hash", "--hash-prefix", "--expect-hash", "--pattern", "--new", "--repl"], ["--dry-run", "--no-backup", "--no-fsync"], 3u64, 3u64)?
     if pos.len() == 0u64 {
         fail Oops { msg: "regex needs FILE PATTERN REPL" }
@@ -7375,6 +7657,9 @@ fn h_regex(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oop
     op.hash_prefix = hash_from_opts(opts)
     op.backup = !map_has_bool(bools, "--no-backup")
     op.sync = !map_has_bool(bools, "--no-fsync")
+    let lk: std.os.Fd = lock_open(ldir.clone())?
+    defer lock_close(move lk)
+    lock_range(lk, lock_key_of(op.path.clone(), ldir.clone()))?
     let (st, found): (FileState, u64) = apply_single_opt(op, map_has_bool(bools, "--dry-run"))?
     if map_has_bool(bools, "--dry-run") {
         let diff: str = unified_diff(st.path, st.orig_text, st.current, false)
@@ -7470,20 +7755,20 @@ fn h_check(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oop
     if bad > 0u64 { 1u8 } else { 0u8 }
 }
 
-fn h_strip(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Oops } {
+fn h_strip(args: Vec<str>, ldir: LockCtx) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Oops } {
     let nargs: u64 = args.len()
     let (pos, _opts, _bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, [], [], nargs, nargs)?
     if pos.len() == 0u64 {
         fail Oops { msg: "strip-bom needs FILE..." }
     }
-    let out: str = strip_bom_lines(pos)?
+    let out: str = strip_bom_lines(pos, ldir.clone())?
     if out.len() > 0u64 {
         out_str("${out}\n")
     }
     0u8
 }
 
-fn h_batch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Oops } {
+fn h_batch(args: Vec<str>, ldir: LockCtx) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { Oops } {
     let (pos, opts, bools): (Vec<str>, Map<str, str>, Map<str, bool>) = split_flags(args, ["--ops", "--mode", "--hash", "--hash-prefix", "--expect-hash"], ["--dry-run", "--no-backup", "--no-fsync", "--no-diff", "--full"], 1u64, 1u64)?
     let cli: BatchCli = BatchCli {}
     cli.ops_source = match map_get_str(opts, "--ops") {
@@ -7503,10 +7788,10 @@ fn h_batch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Ta
     if pos.len() > 0u64 {
         cli.default_file = pos[0u64].clone()
     }
-    do_batch(cli)?
+    do_batch(cli, ldir.clone())?
 }
 
-fn run_cli_plain(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Oops } {
+fn run_cli_plain(argv: Vec<str>, ldir: LockCtx) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { Oops } {
     if argv.len() == 0u64 {
         err_line("usage: editblood <replace|regex|glob|set|toml-set|env-set|batch|read|grep|hash|check|write|append|delete|rename|strip-bom|serve> ...")
         return 2u8
@@ -7517,28 +7802,28 @@ fn run_cli_plain(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
         rest.push(argv[i].clone())
     }
     if cmd == "replace" {
-        return h_replace(rest)?
+        return h_replace(rest, ldir.clone())?
     }
     if cmd == "set" || cmd == "json-set" {
-        return h_set(rest, "json-set")?
+        return h_set(rest, "json-set", ldir.clone())?
     }
     if cmd == "toml-set" {
-        return h_set(rest, "toml-set")?
+        return h_set(rest, "toml-set", ldir.clone())?
     }
     if cmd == "env-set" {
-        return h_set(rest, "env-set")?
+        return h_set(rest, "env-set", ldir.clone())?
     }
     if cmd == "delete" {
-        return h_delete(rest)?
+        return h_delete(rest, ldir.clone())?
     }
     if cmd == "rename" {
-        return h_rename(rest)?
+        return h_rename(rest, ldir.clone())?
     }
     if cmd == "read" {
         return h_read(rest)?
     }
     if cmd == "regex" {
-        return h_regex(rest)?
+        return h_regex(rest, ldir.clone())?
     }
     if cmd == "glob" {
         return h_glob(rest)?
@@ -7553,30 +7838,30 @@ fn run_cli_plain(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
         return h_check(rest)?
     }
     if cmd == "write" {
-        return h_write(rest, "write")?
+        return h_write(rest, "write", ldir.clone())?
     }
     if cmd == "append" {
-        return h_write(rest, "append")?
+        return h_write(rest, "append", ldir.clone())?
     }
     if cmd == "strip-bom" {
-        return h_strip(rest)?
+        return h_strip(rest, ldir.clone())?
     }
     fail Oops { msg: "unknown command '${cmd}'" }
 }
 
-fn run_cli_task(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Oops } {
+fn run_cli_task(argv: Vec<str>, ldir: LockCtx) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { Oops } {
     let cmd: str = argv[0u64].clone()
     let rest: Vec<str> = Vec.new()
     for i in 1..argv.len() {
         rest.push(argv[i].clone())
     }
     if cmd == "batch" {
-        return h_batch(rest)?
+        return h_batch(rest, ldir.clone())?
     }
     if rest.len() > 0u64 {
         fail Oops { msg: "serve takes no arguments" }
     }
-    do_serve()
+    do_serve(ldir.clone())
 }
 
 fn exit_of(r: Result<u8, Oops>) -> u8 needs { std.sys.Stdio } {
@@ -7592,11 +7877,12 @@ fn exit_of(r: Result<u8, Oops>) -> u8 needs { std.sys.Stdio } {
 pub fn main() -> u8 needs { std.sys.Host } {
     let argv: Vec<str> = all_args()
     let is_task: bool = argv.len() > 0u64 && (argv[0u64] == "batch" || argv[0u64] == "serve")
+    let ldir: LockCtx = lock_ctx_init(lock_dir_from_env())
     if is_task {
         provide { std.tasks.PoolTasks } {
-            exit_of(try run_cli_task(argv))
+            exit_of(try run_cli_task(argv, ldir.clone()))
         }
     } else {
-        exit_of(try run_cli_plain(argv))
+        exit_of(try run_cli_plain(argv, ldir.clone()))
     }
 }
