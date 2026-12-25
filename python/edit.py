@@ -144,7 +144,14 @@ def read_text(path):
 
 
 def dominant_nl(text):
-    return "\r\n" if "\r\n" in text else "\n"
+    # Equivalent to '"\r\n" in text' but the find("\r") scan is much
+    # faster on multi-MB text; step across rare lone CRs.
+    i = text.find("\r")
+    while i >= 0:
+        if text[i + 1:i + 2] == "\n":
+            return "\r\n"
+        i = text.find("\r", i + 1)
+    return "\n"
 
 
 def to_file_nl(fragment, nl):
@@ -1086,11 +1093,41 @@ def _bytes_rx(pat, icase):
     return r
 
 
-def _grep_scan(args):
-    path, rx, needle, max_hits = args
+_O_BINARY = getattr(os, "O_BINARY", 0)
+
+
+def _read_file_raw(path):
+    # os.open + os.read skips Python's buffered-file object setup; on a tree
+    # of hundreds of small files (grep -r) that overhead dominated the scan.
+    fd = os.open(path, os.O_RDONLY | _O_BINARY)
     try:
-        with open(path, "rb") as fh:
-            raw = fh.read()
+        first = os.read(fd, 262144)
+        if len(first) < 262144:
+            return first
+        # Large file: rewind and read it in one fstat-sized syscall so a
+        # whole-file grep does not pay a chunked-read + join copy.
+        remaining = os.fstat(fd).st_size
+        os.lseek(fd, 0, 0)
+        b = os.read(fd, remaining)
+        chunks = [b]
+        while True:
+            b = os.read(fd, 4194304)
+            if not b:
+                break
+            chunks.append(b)
+        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _grep_scan(args):
+    path, rx, needle, max_hits, fast_read = args
+    try:
+        if fast_read:
+            raw = _read_file_raw(path)
+        else:
+            with open(path, "rb") as fh:
+                raw = fh.read()
     except OSError:
         return [], []
     if needle is not None and needle.isascii() and "\n" not in needle and "\r" not in needle \
@@ -1404,6 +1441,63 @@ def _expand_grep_paths(paths, glob_pat=None):
     return out
 
 
+def _grep_scan_parallel(jobs):
+    """Scan files on a few raw worker threads. Whole-file scans are I/O
+    bound (open/read per file), so contiguous slices go to each worker;
+    using _thread directly avoids importing concurrent.futures/logging,
+    which cost more than the scans on a grep -r of small files."""
+    import _thread
+
+    n = len(jobs)
+    workers = 8 if n < 64 else 16
+    if workers > n:
+        workers = n
+    step = (n + workers - 1) // workers
+    parts = [(i, i + step if i + step < n else n) for i in range(0, n, step)]
+    results = [None] * n
+    err = [None]
+    lock = _thread.allocate_lock()
+    remaining = [len(parts)]
+
+    def run(start, stop):
+        try:
+            r = [_grep_scan(j) for j in jobs[start:stop]]
+        except BaseException as e:
+            lock.acquire()
+            if err[0] is None:
+                err[0] = e
+            lock.release()
+        else:
+            lock.acquire()
+            results[start:stop] = r
+            lock.release()
+        lock.acquire()
+        remaining[0] -= 1
+        lock.release()
+
+    started = 0
+    for start, stop in parts:
+        try:
+            _thread.start_new_thread(run, (start, stop))
+            started += 1
+        except Exception:
+            break
+    for start, stop in parts[started:]:
+        run(start, stop)
+    while True:
+        lock.acquire()
+        done = remaining[0] <= 0
+        lock.release()
+        if done:
+            break
+        import time
+
+        time.sleep(0.0002)
+    if err[0] is not None:
+        raise err[0]
+    return results
+
+
 def core_grep(pattern, files, ignore_case=False, max_matches=200, full=False, glob_pat=None):
     pat = str(pattern)
     # Literal fast path: a pattern with no regex metacharacters (and no
@@ -1423,13 +1517,11 @@ def core_grep(pattern, files, ignore_case=False, max_matches=200, full=False, gl
     max_matches = int(max_matches)
     cap = max_matches if max_matches > 0 else None
     per_file = (cap + 1) if cap is not None else float("inf")
-    jobs = [(p, rx, needle, per_file) for p in files]
+    fast_read = len(files) >= 4
+    jobs = [(p, rx, needle, per_file, fast_read) for p in files]
     skipped = []
     if len(files) >= 4:
-        from concurrent.futures import ThreadPoolExecutor
-
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            results = list(ex.map(_grep_scan, jobs))
+        results = _grep_scan_parallel(jobs)
     else:
         results = [_grep_scan(j) for j in jobs]
     out = []
@@ -2230,6 +2322,9 @@ def op_files(op):
 
 
 _SERVE_READ_CACHE = {}
+_SERVE_FILE_CACHE = {}
+_SERVE_FILE_MAX_BYTES = 48 * 1024 * 1024
+_SERVE_FILE_MAX_TOTAL = 96 * 1024 * 1024
 _SERVE_READ_LOCK = None
 
 
@@ -2243,13 +2338,64 @@ def _serve_read_lock():
 
 
 def _serve_cache_drop(path):
-    if not _SERVE_READ_CACHE:
-        return
     ap = os.path.abspath(path)
     lock = _serve_read_lock()
     with lock:
         for k in [k for k in _SERVE_READ_CACHE if os.path.abspath(k[0]) == ap]:
             del _SERVE_READ_CACHE[k]
+        _SERVE_FILE_CACHE.pop(ap, None)
+
+
+def _serve_read_window(p, head, tail, lines, mtime_ns, size):
+    """Windowed serve read over a per-file cache of decoded lines. The file
+    is read, hashed and split once per (mtime_ns, size); later windows in the
+    same serve session only slice the cached line list. Returns None when
+    the file is too large to cache (caller falls back to a whole read)."""
+    if size > _SERVE_FILE_MAX_BYTES:
+        return None
+    ap = os.path.abspath(p)
+    lock = _serve_read_lock()
+    ent = None
+    with lock:
+        cand = _SERVE_FILE_CACHE.get(ap)
+        if cand is not None and cand["mtime_ns"] == mtime_ns and cand["size"] == size:
+            _SERVE_FILE_CACHE[ap] = _SERVE_FILE_CACHE.pop(ap)
+            ent = cand
+    if ent is None:
+        with open(p, "rb") as fh:
+            raw = fh.read()
+        text, _enc = decode_clean(raw, p)
+        ls_all = text.splitlines()
+        ent = {
+            "mtime_ns": mtime_ns,
+            "size": len(raw),
+            "sha256": sha256_hex(raw),
+            "line_count": len(ls_all),
+            "lines": ls_all,
+        }
+        with lock:
+            _SERVE_FILE_CACHE.pop(ap, None)
+            _SERVE_FILE_CACHE[ap] = ent
+            total = sum(e["size"] for e in _SERVE_FILE_CACHE.values())
+            while len(_SERVE_FILE_CACHE) > 8 or total > _SERVE_FILE_MAX_TOTAL:
+                old = next(iter(_SERVE_FILE_CACHE))
+                if old == ap:
+                    break
+                total -= _SERVE_FILE_CACHE.pop(old)["size"]
+    ls = ent["lines"]
+    if lines:
+        a, _, b = str(lines).partition("-")
+        start = max(1, int(a)) if a.strip() else 1
+        end = int(b) if b.strip() else len(ls)
+        ls = ls[start - 1:end]
+    elif head is not None:
+        ls = ls[:int(head)]
+    elif tail is not None:
+        n = int(tail)
+        ls = ls[-n:] if n > 0 else []
+    out = "\n".join(_elide_line(line) for line in ls) + ("\n" if ls else "")
+    meta = {"sha256": ent["sha256"], "raw_len": ent["size"], "line_count": ent["line_count"]}
+    return out, meta
 
 
 def _serve_read(op):
@@ -2281,7 +2427,13 @@ def _serve_read(op):
     except OSError:
         mtime_ns, size = None, None
     meta = {}
-    out = core_read(p, head, tail, lines, full=full, meta=meta)
+    win = None
+    if not full and mtime_ns is not None:
+        win = _serve_read_window(p, head, tail, lines, mtime_ns, size)
+    if win is not None:
+        out, meta = win
+    else:
+        out = core_read(p, head, tail, lines, full=full, meta=meta)
     entry = {
         "sha256": meta.get("sha256"),
         "mtime_ns": mtime_ns,
@@ -2395,15 +2547,54 @@ def unified_diff(path, old, new, full=False):
     new_lines = new.splitlines()
     old_has_nl = (not old) or old.endswith("\n")
     new_has_nl = (not new) or new.endswith("\n")
+    n_old = len(old_lines)
+    n_new = len(new_lines)
 
-    def _items(lines, has_nl):
-        items = [(line, True) for line in lines]
-        if items and not has_nl:
-            items[-1] = (lines[-1], False)
+    # Trim the common line prefix/suffix before matching on large inputs.
+    # Without this a one-line edit in a 200k-line file feeds every identical
+    # line through SequenceMatcher (chain_b dominates; ~390ms). Three context
+    # lines stay inside the matched window so grouped opcodes keep the same
+    # hunks. Small inputs keep the untrimmed difflib path so their alignment
+    # stays byte-identical on repeated lines.
+    lo = 0
+    suf = 0
+    hi_o = n_old
+    hi_n = n_new
+    if n_old + n_new > 20000:
+        ol = old_lines
+        nw = new_lines
+        lim = n_old if n_old < n_new else n_new
+        pre = 0
+        while pre < lim and ol[pre] == nw[pre]:
+            pre += 1
+        if pre == lim and lim and (
+            (lim - 1 == n_old - 1 and not old_has_nl)
+            != (lim - 1 == n_new - 1 and not new_has_nl)
+        ):
+            pre -= 1
+        rem = lim - pre
+        if rem and n_old and n_new and old_has_nl != new_has_nl:
+            rem = 0
+        while suf < rem and ol[n_old - 1 - suf] == nw[n_new - 1 - suf]:
+            suf += 1
+        lo = pre - 3 if pre > 3 else 0
+        hi_o = n_old - suf + 3
+        if hi_o > n_old:
+            hi_o = n_old
+        hi_n = n_new - suf + 3
+        if hi_n > n_new:
+            hi_n = n_new
+
+    def _items(lines, start, stop, has_nl, n):
+        items = [(line, True) for line in lines[start:stop]]
+        if items and stop == n and not has_nl:
+            items[-1] = (lines[n - 1], False)
         return items
 
     matcher = difflib.SequenceMatcher(
-        None, _items(old_lines, old_has_nl), _items(new_lines, new_has_nl)
+        None,
+        _items(old_lines, lo, hi_o, old_has_nl, n_old),
+        _items(new_lines, lo, hi_n, new_has_nl, n_new),
     )
     out = [f"--- {path}", f"+++ {path}"]
     lf_terminated = set()
@@ -2418,14 +2609,18 @@ def unified_diff(path, old, new, full=False):
 
     for group in matcher.get_grouped_opcodes(3):
         first, last = group[0], group[-1]
-        out.append(f"@@ -{_fmt_range(first[1], last[2])} +{_fmt_range(first[3], last[4])} @@")
+        out.append(
+            f"@@ -{_fmt_range(first[1] + lo, last[2] + lo)} "
+            f"+{_fmt_range(first[3] + lo, last[4] + lo)} @@"
+        )
         for tag, i1, i2, j1, j2 in group:
             if tag == "equal":
                 for off, i in enumerate(range(i1, i2)):
-                    j = j1 + off
+                    i += lo
+                    j = j1 + off + lo
                     at_eof_no_nl = (
-                        i == len(old_lines) - 1
-                        and j == len(new_lines) - 1
+                        i == n_old - 1
+                        and j == n_new - 1
                         and not old_has_nl
                         and not new_has_nl
                     )
@@ -2433,14 +2628,14 @@ def unified_diff(path, old, new, full=False):
                     if at_eof_no_nl:
                         out.append(_NO_NL_MARKER)
             if tag in ("replace", "delete"):
-                for i in range(i1, i2):
-                    at_eof_no_nl = i == len(old_lines) - 1 and not old_has_nl
+                for i in range(i1 + lo, i2 + lo):
+                    at_eof_no_nl = i == n_old - 1 and not old_has_nl
                     _add(_diff_content("-", old_lines[i], full), no_nl_content=at_eof_no_nl)
                     if at_eof_no_nl:
                         out.append(_NO_NL_MARKER)
             if tag in ("replace", "insert"):
-                for j in range(j1, j2):
-                    at_eof_no_nl = j == len(new_lines) - 1 and not new_has_nl
+                for j in range(j1 + lo, j2 + lo):
+                    at_eof_no_nl = j == n_new - 1 and not new_has_nl
                     _add(_diff_content("+", new_lines[j], full), no_nl_content=at_eof_no_nl)
                     if at_eof_no_nl:
                         out.append(_NO_NL_MARKER)
