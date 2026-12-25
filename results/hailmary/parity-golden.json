@@ -1,0 +1,3380 @@
+{
+  "grep_literal": {
+    "python": {
+      "rc": 0,
+      "digest": "4def9f4f5f37281c",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 59,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "4def9f4f5f37281c",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 59,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "4def9f4f5f37281c",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 59,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "4def9f4f5f37281c",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 59,
+      "err_len": 0
+    }
+  },
+  "grep_literal_nonl": {
+    "python": {
+      "rc": 0,
+      "digest": "4def9f4f5f37281c",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 59,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "4def9f4f5f37281c",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 59,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "4def9f4f5f37281c",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 59,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "4def9f4f5f37281c",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 59,
+      "err_len": 0
+    }
+  },
+  "grep_crlf": {
+    "python": {
+      "rc": 0,
+      "digest": "e8a76c2da2b533a7",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 26,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "e8a76c2da2b533a7",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 26,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "e8a76c2da2b533a7",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 26,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "e8a76c2da2b533a7",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 26,
+      "err_len": 0
+    }
+  },
+  "grep_u16le": {
+    "python": {
+      "rc": 0,
+      "digest": "ebe167aa6bf637b4",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 30,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "ebe167aa6bf637b4",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 30,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "ebe167aa6bf637b4",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 30,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "ebe167aa6bf637b4",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 30,
+      "err_len": 0
+    }
+  },
+  "grep_u16be": {
+    "python": {
+      "rc": 0,
+      "digest": "ff4eac3395cca365",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 31,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "ff4eac3395cca365",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 31,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "ff4eac3395cca365",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 31,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "ff4eac3395cca365",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 31,
+      "err_len": 0
+    }
+  },
+  "grep_latin": {
+    "python": {
+      "rc": 0,
+      "digest": "a3097b62e7a4ff8c",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 35,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "a3097b62e7a4ff8c",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 35,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "a3097b62e7a4ff8c",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 35,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "a3097b62e7a4ff8c",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 35,
+      "err_len": 0
+    }
+  },
+  "grep_binary_skip": {
+    "python": {
+      "rc": 0,
+      "digest": "fd2ee7894c710688",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 59,
+      "err_len": 32
+    },
+    "go": {
+      "rc": 0,
+      "digest": "fd2ee7894c710688",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 59,
+      "err_len": 32
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "fd2ee7894c710688",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 59,
+      "err_len": 32
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "fd2ee7894c710688",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 59,
+      "err_len": 32
+    }
+  },
+  "grep_dir_recurse": {
+    "python": {
+      "rc": 0,
+      "digest": "0e29b0ee8af37e4f",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 473,
+      "err_len": 32
+    },
+    "go": {
+      "rc": 0,
+      "digest": "0e29b0ee8af37e4f",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 473,
+      "err_len": 32
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "0e29b0ee8af37e4f",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 473,
+      "err_len": 32
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "0e29b0ee8af37e4f",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 473,
+      "err_len": 32
+    }
+  },
+  "grep_glob_filter": {
+    "python": {
+      "rc": 0,
+      "digest": "0777365073f364d4",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 473,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "0777365073f364d4",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 473,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "0777365073f364d4",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 473,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "0777365073f364d4",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 473,
+      "err_len": 0
+    }
+  },
+  "grep_glob_filter_log": {
+    "python": {
+      "rc": 1,
+      "digest": "6b86b273ff34fce1",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 0,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 1,
+      "digest": "6b86b273ff34fce1",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 0,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 1,
+      "digest": "6b86b273ff34fce1",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 0,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 1,
+      "digest": "6b86b273ff34fce1",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 0,
+      "err_len": 0
+    }
+  },
+  "grep_i_ascii": {
+    "python": {
+      "rc": 0,
+      "digest": "9f87fcc12cf57b44",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 88,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "9f87fcc12cf57b44",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 88,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "9f87fcc12cf57b44",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 88,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "9f87fcc12cf57b44",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 88,
+      "err_len": 0
+    }
+  },
+  "grep_max1": {
+    "python": {
+      "rc": 0,
+      "digest": "61812777ebbd52bc",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 29,
+      "err_len": 57
+    },
+    "go": {
+      "rc": 0,
+      "digest": "61812777ebbd52bc",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 29,
+      "err_len": 57
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "61812777ebbd52bc",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 29,
+      "err_len": 57
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "61812777ebbd52bc",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 29,
+      "err_len": 57
+    }
+  },
+  "grep_longline_elide": {
+    "python": {
+      "rc": 0,
+      "digest": "bc9e65fe748ff6e0",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 259,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "bc9e65fe748ff6e0",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 259,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "bc9e65fe748ff6e0",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 259,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "bc9e65fe748ff6e0",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 259,
+      "err_len": 0
+    }
+  },
+  "grep_longline_full": {
+    "python": {
+      "rc": 0,
+      "digest": "bc0a9a5d7d4b5387",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 360,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "bc0a9a5d7d4b5387",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 360,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "bc0a9a5d7d4b5387",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 360,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "bc0a9a5d7d4b5387",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 360,
+      "err_len": 0
+    }
+  },
+  "grep_regex_anchor_start": {
+    "python": {
+      "rc": 0,
+      "digest": "9af1b0dc21212222",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 30,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "9af1b0dc21212222",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 30,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "9af1b0dc21212222",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 30,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "9af1b0dc21212222",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 30,
+      "err_len": 0
+    }
+  },
+  "grep_regex_anchor_end": {
+    "python": {
+      "rc": 0,
+      "digest": "9af1b0dc21212222",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 30,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "9af1b0dc21212222",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 30,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "9af1b0dc21212222",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 30,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "9af1b0dc21212222",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 30,
+      "err_len": 0
+    }
+  },
+  "grep_regex_class": {
+    "python": {
+      "rc": 0,
+      "digest": "4def9f4f5f37281c",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 59,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "4def9f4f5f37281c",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 59,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "4def9f4f5f37281c",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 59,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "4def9f4f5f37281c",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 59,
+      "err_len": 0
+    }
+  },
+  "grep_regex_alt": {
+    "python": {
+      "rc": 0,
+      "digest": "eb53b3fbf237e1bc",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 53,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "eb53b3fbf237e1bc",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 53,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "eb53b3fbf237e1bc",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 53,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "eb53b3fbf237e1bc",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 53,
+      "err_len": 0
+    }
+  },
+  "grep_missing_file": {
+    "python": {
+      "rc": 0,
+      "digest": "4def9f4f5f37281c",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 59,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "4def9f4f5f37281c",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 59,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "4def9f4f5f37281c",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 59,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "4def9f4f5f37281c",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 59,
+      "err_len": 0
+    }
+  },
+  "glob_starstar_txt": {
+    "python": {
+      "rc": 0,
+      "digest": "19809a100261e700",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 34,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "19809a100261e700",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 34,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "19809a100261e700",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 34,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "19809a100261e700",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 34,
+      "err_len": 0
+    }
+  },
+  "glob_root_txt": {
+    "python": {
+      "rc": 0,
+      "digest": "522654226194451e",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 7,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "522654226194451e",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 7,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "522654226194451e",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 7,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "522654226194451e",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 7,
+      "err_len": 0
+    }
+  },
+  "glob_sub_log": {
+    "python": {
+      "rc": 0,
+      "digest": "35242ee6f92446fa",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 11,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "35242ee6f92446fa",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 11,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "35242ee6f92446fa",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 11,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "35242ee6f92446fa",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 11,
+      "err_len": 0
+    }
+  },
+  "glob_deep_name": {
+    "python": {
+      "rc": 0,
+      "digest": "5b55c40f867958d5",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 16,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "5b55c40f867958d5",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 16,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "5b55c40f867958d5",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 16,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "5b55c40f867958d5",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 16,
+      "err_len": 0
+    }
+  },
+  "glob_multi_dedup": {
+    "python": {
+      "rc": 0,
+      "digest": "19809a100261e700",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 34,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "19809a100261e700",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 34,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "19809a100261e700",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 34,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "19809a100261e700",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 34,
+      "err_len": 0
+    }
+  },
+  "glob_no_match": {
+    "python": {
+      "rc": 1,
+      "digest": "6b86b273ff34fce1",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 0,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 1,
+      "digest": "6b86b273ff34fce1",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 0,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 1,
+      "digest": "6b86b273ff34fce1",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 0,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 1,
+      "digest": "6b86b273ff34fce1",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 0,
+      "err_len": 0
+    }
+  },
+  "glob_missing_root": {
+    "python": {
+      "rc": 1,
+      "digest": "6b86b273ff34fce1",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 0,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 1,
+      "digest": "6b86b273ff34fce1",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 0,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 1,
+      "digest": "6b86b273ff34fce1",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 0,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 1,
+      "digest": "6b86b273ff34fce1",
+      "after": {
+        ".git/hidden.txt": "e084a3683ef795d1:7",
+        "f1.txt": "2c8b08da5ce60398:4",
+        "f2.log": "27dd8ed44a83ff94:4",
+        "sub/deep/f4.txt": "ab929fcd55940379:5",
+        "sub/f3.txt": "f6936912184481f5:6",
+        "sub/f5.md": "ac169f9fb7cb48d4:5"
+      },
+      "out_len": 0,
+      "err_len": 0
+    }
+  },
+  "read_lines_u16le": {
+    "python": {
+      "rc": 0,
+      "digest": "3979ba4be30ec109",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 16,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "3979ba4be30ec109",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 16,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "3979ba4be30ec109",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 16,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "3979ba4be30ec109",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 16,
+      "err_len": 0
+    }
+  },
+  "read_lines_latin": {
+    "python": {
+      "rc": 0,
+      "digest": "81fa758513957253",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 8,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "81fa758513957253",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 8,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "81fa758513957253",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 8,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "81fa758513957253",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 8,
+      "err_len": 0
+    }
+  },
+  "read_lines_crlf": {
+    "python": {
+      "rc": 0,
+      "digest": "abe9efd1ccce4fc5",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 11,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "abe9efd1ccce4fc5",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 11,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "abe9efd1ccce4fc5",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 11,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "abe9efd1ccce4fc5",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 11,
+      "err_len": 0
+    }
+  },
+  "read_head_nonl": {
+    "python": {
+      "rc": 0,
+      "digest": "a94651fe1720eccf",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 29,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "a94651fe1720eccf",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 29,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "a94651fe1720eccf",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 29,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "a94651fe1720eccf",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 29,
+      "err_len": 0
+    }
+  },
+  "read_tail_nonl": {
+    "python": {
+      "rc": 0,
+      "digest": "0c84d3606ff07fde",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 18,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "0c84d3606ff07fde",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 18,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "0c84d3606ff07fde",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 18,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "0c84d3606ff07fde",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 18,
+      "err_len": 0
+    }
+  },
+  "read_longline_elide": {
+    "python": {
+      "rc": 0,
+      "digest": "d935636b30ff37dd",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 229,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "d935636b30ff37dd",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 229,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "d935636b30ff37dd",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 229,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "d935636b30ff37dd",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 229,
+      "err_len": 0
+    }
+  },
+  "read_longline_full": {
+    "python": {
+      "rc": 0,
+      "digest": "1acdc5ae64fa83c7",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 330,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "1acdc5ae64fa83c7",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 330,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "1acdc5ae64fa83c7",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 330,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "1acdc5ae64fa83c7",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 330,
+      "err_len": 0
+    }
+  },
+  "read_lines_beyond": {
+    "python": {
+      "rc": 0,
+      "digest": "5feceb66ffc86f38",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 0,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "5feceb66ffc86f38",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 0,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "5feceb66ffc86f38",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 0,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "5feceb66ffc86f38",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 0,
+      "err_len": 0
+    }
+  },
+  "read_empty": {
+    "python": {
+      "rc": 0,
+      "digest": "5feceb66ffc86f38",
+      "after": {
+        "empty.txt": "e3b0c44298fc1c14:0"
+      },
+      "out_len": 0,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "5feceb66ffc86f38",
+      "after": {
+        "empty.txt": "e3b0c44298fc1c14:0"
+      },
+      "out_len": 0,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "5feceb66ffc86f38",
+      "after": {
+        "empty.txt": "e3b0c44298fc1c14:0"
+      },
+      "out_len": 0,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "5feceb66ffc86f38",
+      "after": {
+        "empty.txt": "e3b0c44298fc1c14:0"
+      },
+      "out_len": 0,
+      "err_len": 0
+    }
+  },
+  "read_mid_big": {
+    "python": {
+      "rc": 0,
+      "digest": "b5d8e2585a0af863",
+      "after": {
+        "big.txt": "58b1175edf4b1468:1488900"
+      },
+      "out_len": 180,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "b5d8e2585a0af863",
+      "after": {
+        "big.txt": "58b1175edf4b1468:1488900"
+      },
+      "out_len": 180,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "b5d8e2585a0af863",
+      "after": {
+        "big.txt": "58b1175edf4b1468:1488900"
+      },
+      "out_len": 180,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "b5d8e2585a0af863",
+      "after": {
+        "big.txt": "58b1175edf4b1468:1488900"
+      },
+      "out_len": 180,
+      "err_len": 0
+    }
+  },
+  "read_head_big": {
+    "python": {
+      "rc": 0,
+      "digest": "230552a423e7e598",
+      "after": {
+        "big.txt": "58b1175edf4b1468:1488900"
+      },
+      "out_len": 78,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "230552a423e7e598",
+      "after": {
+        "big.txt": "58b1175edf4b1468:1488900"
+      },
+      "out_len": 78,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "230552a423e7e598",
+      "after": {
+        "big.txt": "58b1175edf4b1468:1488900"
+      },
+      "out_len": 78,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "230552a423e7e598",
+      "after": {
+        "big.txt": "58b1175edf4b1468:1488900"
+      },
+      "out_len": 78,
+      "err_len": 0
+    }
+  },
+  "regex_replace_groups": {
+    "python": {
+      "rc": 0,
+      "digest": "9a383d8baad20fbd",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "f788f812f7d11fc9:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 41,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "9a383d8baad20fbd",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "f788f812f7d11fc9:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 41,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "9a383d8baad20fbd",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "f788f812f7d11fc9:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 41,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "9a383d8baad20fbd",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "f788f812f7d11fc9:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 41,
+      "err_len": 0
+    }
+  },
+  "regex_replace_anchor": {
+    "python": {
+      "rc": 0,
+      "digest": "b51535b9b90dcb00",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 43,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "b51535b9b90dcb00",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 43,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "b51535b9b90dcb00",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 43,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "b51535b9b90dcb00",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 43,
+      "err_len": 0
+    }
+  },
+  "regex_replace_anchor_end": {
+    "python": {
+      "rc": 0,
+      "digest": "b51535b9b90dcb00",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 43,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "b51535b9b90dcb00",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 43,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "b51535b9b90dcb00",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 43,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "b51535b9b90dcb00",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 43,
+      "err_len": 0
+    }
+  },
+  "regex_replace_crlf": {
+    "python": {
+      "rc": 0,
+      "digest": "f929f2fe5c3a47c5",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "0331873850bdfb74:16",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 39,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "f929f2fe5c3a47c5",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "0331873850bdfb74:16",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 39,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "f929f2fe5c3a47c5",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "0331873850bdfb74:16",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 39,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "f929f2fe5c3a47c5",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "0331873850bdfb74:16",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 39,
+      "err_len": 0
+    }
+  },
+  "regex_replace_u16": {
+    "python": {
+      "rc": 0,
+      "digest": "49e1c4d98292566d",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "e509922d60177190:38"
+      },
+      "out_len": 38,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "49e1c4d98292566d",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "e509922d60177190:38"
+      },
+      "out_len": 38,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "49e1c4d98292566d",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "e509922d60177190:38"
+      },
+      "out_len": 38,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "49e1c4d98292566d",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "e509922d60177190:38"
+      },
+      "out_len": 38,
+      "err_len": 0
+    }
+  },
+  "regex_replace_lookahead": {
+    "python": {
+      "rc": 0,
+      "digest": "9a383d8baad20fbd",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "190aa7287127bd20:840",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 41,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 2,
+      "digest": "1447ef3b6b562257",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 0,
+      "err_len": 61
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "9a383d8baad20fbd",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "190aa7287127bd20:840",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 41,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 2,
+      "digest": "f91e43e75fa9144d",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 0,
+      "err_len": 82
+    }
+  },
+  "regex_replace_backref_pat": {
+    "python": {
+      "rc": 0,
+      "digest": "4f1550ae95d7cb39",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 40,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 2,
+      "digest": "f2aa66c07dba961d",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 0,
+      "err_len": 74
+    },
+    "rust": {
+      "rc": 2,
+      "digest": "e5f14b121f50063e",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 0,
+      "err_len": 86
+    },
+    "blood": {
+      "rc": 2,
+      "digest": "e5f14b121f50063e",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 0,
+      "err_len": 86
+    }
+  },
+  "regex_replace_count1": {
+    "python": {
+      "rc": 2,
+      "digest": "401124cebeceaadf",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 0,
+      "err_len": 85
+    },
+    "go": {
+      "rc": 2,
+      "digest": "3db4f139cf73c5df",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 0,
+      "err_len": 70
+    },
+    "rust": {
+      "rc": 2,
+      "digest": "401124cebeceaadf",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 0,
+      "err_len": 85
+    },
+    "blood": {
+      "rc": 2,
+      "digest": "401124cebeceaadf",
+      "after": {
+        "anchored.txt": "24feb64f7a1c24d2:39",
+        "crlf.txt": "3e1c44bf2402ba9a:24",
+        "items.txt": "b1bd07840f7ddce0:890",
+        "u16.txt": "448a21c0ada94e5d:54"
+      },
+      "out_len": 0,
+      "err_len": 85
+    }
+  },
+  "edit_diff_crlf": {
+    "python": {
+      "rc": 0,
+      "digest": "7484d85056b76f59",
+      "after": {
+        "crlf.txt": "af52b2eca0f4deb5:31",
+        "crlf.txt.pre-edit.bak": "01303d5e13dbbc7a:31",
+        "first.txt": "705ccbb1156307c6:28",
+        "long.txt": "ffaa1b3d932bf7fa:310",
+        "nonl.txt": "ede3989c8be8011f:16"
+      },
+      "out_len": 39,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "7484d85056b76f59",
+      "after": {
+        "crlf.txt": "af52b2eca0f4deb5:31",
+        "crlf.txt.pre-edit.bak": "01303d5e13dbbc7a:31",
+        "first.txt": "705ccbb1156307c6:28",
+        "long.txt": "ffaa1b3d932bf7fa:310",
+        "nonl.txt": "ede3989c8be8011f:16"
+      },
+      "out_len": 39,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "7484d85056b76f59",
+      "after": {
+        "crlf.txt": "af52b2eca0f4deb5:31",
+        "crlf.txt.pre-edit.bak": "01303d5e13dbbc7a:31",
+        "first.txt": "705ccbb1156307c6:28",
+        "long.txt": "ffaa1b3d932bf7fa:310",
+        "nonl.txt": "ede3989c8be8011f:16"
+      },
+      "out_len": 39,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "7484d85056b76f59",
+      "after": {
+        "crlf.txt": "af52b2eca0f4deb5:31",
+        "crlf.txt.pre-edit.bak": "01303d5e13dbbc7a:31",
+        "first.txt": "705ccbb1156307c6:28",
+        "long.txt": "ffaa1b3d932bf7fa:310",
+        "nonl.txt": "ede3989c8be8011f:16"
+      },
+      "out_len": 39,
+      "err_len": 0
+    }
+  },
+  "edit_diff_nonl_last": {
+    "python": {
+      "rc": 0,
+      "digest": "9e0c430e5d721c7e",
+      "after": {
+        "crlf.txt": "01303d5e13dbbc7a:31",
+        "first.txt": "705ccbb1156307c6:28",
+        "long.txt": "ffaa1b3d932bf7fa:310",
+        "nonl.txt": "e0c7e3ffda6407a5:16",
+        "nonl.txt.pre-edit.bak": "ede3989c8be8011f:16"
+      },
+      "out_len": 39,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "9e0c430e5d721c7e",
+      "after": {
+        "crlf.txt": "01303d5e13dbbc7a:31",
+        "first.txt": "705ccbb1156307c6:28",
+        "long.txt": "ffaa1b3d932bf7fa:310",
+        "nonl.txt": "e0c7e3ffda6407a5:16",
+        "nonl.txt.pre-edit.bak": "ede3989c8be8011f:16"
+      },
+      "out_len": 39,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "9e0c430e5d721c7e",
+      "after": {
+        "crlf.txt": "01303d5e13dbbc7a:31",
+        "first.txt": "705ccbb1156307c6:28",
+        "long.txt": "ffaa1b3d932bf7fa:310",
+        "nonl.txt": "e0c7e3ffda6407a5:16",
+        "nonl.txt.pre-edit.bak": "ede3989c8be8011f:16"
+      },
+      "out_len": 39,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "9e0c430e5d721c7e",
+      "after": {
+        "crlf.txt": "01303d5e13dbbc7a:31",
+        "first.txt": "705ccbb1156307c6:28",
+        "long.txt": "ffaa1b3d932bf7fa:310",
+        "nonl.txt": "e0c7e3ffda6407a5:16",
+        "nonl.txt.pre-edit.bak": "ede3989c8be8011f:16"
+      },
+      "out_len": 39,
+      "err_len": 0
+    }
+  },
+  "edit_diff_nonl_first": {
+    "python": {
+      "rc": 0,
+      "digest": "9e0c430e5d721c7e",
+      "after": {
+        "crlf.txt": "01303d5e13dbbc7a:31",
+        "first.txt": "705ccbb1156307c6:28",
+        "long.txt": "ffaa1b3d932bf7fa:310",
+        "nonl.txt": "452dcc3b4ad8d307:16",
+        "nonl.txt.pre-edit.bak": "ede3989c8be8011f:16"
+      },
+      "out_len": 39,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "9e0c430e5d721c7e",
+      "after": {
+        "crlf.txt": "01303d5e13dbbc7a:31",
+        "first.txt": "705ccbb1156307c6:28",
+        "long.txt": "ffaa1b3d932bf7fa:310",
+        "nonl.txt": "452dcc3b4ad8d307:16",
+        "nonl.txt.pre-edit.bak": "ede3989c8be8011f:16"
+      },
+      "out_len": 39,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "9e0c430e5d721c7e",
+      "after": {
+        "crlf.txt": "01303d5e13dbbc7a:31",
+        "first.txt": "705ccbb1156307c6:28",
+        "long.txt": "ffaa1b3d932bf7fa:310",
+        "nonl.txt": "452dcc3b4ad8d307:16",
+        "nonl.txt.pre-edit.bak": "ede3989c8be8011f:16"
+      },
+      "out_len": 39,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "9e0c430e5d721c7e",
+      "after": {
+        "crlf.txt": "01303d5e13dbbc7a:31",
+        "first.txt": "705ccbb1156307c6:28",
+        "long.txt": "ffaa1b3d932bf7fa:310",
+        "nonl.txt": "452dcc3b4ad8d307:16",
+        "nonl.txt.pre-edit.bak": "ede3989c8be8011f:16"
+      },
+      "out_len": 39,
+      "err_len": 0
+    }
+  },
+  "edit_diff_firstline": {
+    "python": {
+      "rc": 0,
+      "digest": "44553c10dc50c235",
+      "after": {
+        "crlf.txt": "01303d5e13dbbc7a:31",
+        "first.txt": "a5f041e5d108bffb:28",
+        "first.txt.pre-edit.bak": "705ccbb1156307c6:28",
+        "long.txt": "ffaa1b3d932bf7fa:310",
+        "nonl.txt": "ede3989c8be8011f:16"
+      },
+      "out_len": 40,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "44553c10dc50c235",
+      "after": {
+        "crlf.txt": "01303d5e13dbbc7a:31",
+        "first.txt": "a5f041e5d108bffb:28",
+        "first.txt.pre-edit.bak": "705ccbb1156307c6:28",
+        "long.txt": "ffaa1b3d932bf7fa:310",
+        "nonl.txt": "ede3989c8be8011f:16"
+      },
+      "out_len": 40,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "44553c10dc50c235",
+      "after": {
+        "crlf.txt": "01303d5e13dbbc7a:31",
+        "first.txt": "a5f041e5d108bffb:28",
+        "first.txt.pre-edit.bak": "705ccbb1156307c6:28",
+        "long.txt": "ffaa1b3d932bf7fa:310",
+        "nonl.txt": "ede3989c8be8011f:16"
+      },
+      "out_len": 40,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "44553c10dc50c235",
+      "after": {
+        "crlf.txt": "01303d5e13dbbc7a:31",
+        "first.txt": "a5f041e5d108bffb:28",
+        "first.txt.pre-edit.bak": "705ccbb1156307c6:28",
+        "long.txt": "ffaa1b3d932bf7fa:310",
+        "nonl.txt": "ede3989c8be8011f:16"
+      },
+      "out_len": 40,
+      "err_len": 0
+    }
+  },
+  "edit_diff_longline": {
+    "python": {
+      "rc": 0,
+      "digest": "3776c4c8c417ea3f",
+      "after": {
+        "crlf.txt": "01303d5e13dbbc7a:31",
+        "first.txt": "705ccbb1156307c6:28",
+        "long.txt": "5c1a85950f2be273:310",
+        "long.txt.pre-edit.bak": "ffaa1b3d932bf7fa:310",
+        "nonl.txt": "ede3989c8be8011f:16"
+      },
+      "out_len": 39,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "3776c4c8c417ea3f",
+      "after": {
+        "crlf.txt": "01303d5e13dbbc7a:31",
+        "first.txt": "705ccbb1156307c6:28",
+        "long.txt": "5c1a85950f2be273:310",
+        "long.txt.pre-edit.bak": "ffaa1b3d932bf7fa:310",
+        "nonl.txt": "ede3989c8be8011f:16"
+      },
+      "out_len": 39,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "3776c4c8c417ea3f",
+      "after": {
+        "crlf.txt": "01303d5e13dbbc7a:31",
+        "first.txt": "705ccbb1156307c6:28",
+        "long.txt": "5c1a85950f2be273:310",
+        "long.txt.pre-edit.bak": "ffaa1b3d932bf7fa:310",
+        "nonl.txt": "ede3989c8be8011f:16"
+      },
+      "out_len": 39,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "3776c4c8c417ea3f",
+      "after": {
+        "crlf.txt": "01303d5e13dbbc7a:31",
+        "first.txt": "705ccbb1156307c6:28",
+        "long.txt": "5c1a85950f2be273:310",
+        "long.txt.pre-edit.bak": "ffaa1b3d932bf7fa:310",
+        "nonl.txt": "ede3989c8be8011f:16"
+      },
+      "out_len": 39,
+      "err_len": 0
+    }
+  },
+  "edit_diff_longline_full": {
+    "python": {
+      "rc": 2,
+      "digest": "8805cfc04c4e06c9",
+      "after": {
+        "crlf.txt": "01303d5e13dbbc7a:31",
+        "first.txt": "705ccbb1156307c6:28",
+        "long.txt": "ffaa1b3d932bf7fa:310",
+        "nonl.txt": "ede3989c8be8011f:16"
+      },
+      "out_len": 0,
+      "err_len": 32
+    },
+    "go": {
+      "rc": 2,
+      "digest": "5038b93f252cb0a3",
+      "after": {
+        "crlf.txt": "01303d5e13dbbc7a:31",
+        "first.txt": "705ccbb1156307c6:28",
+        "long.txt": "ffaa1b3d932bf7fa:310",
+        "nonl.txt": "ede3989c8be8011f:16"
+      },
+      "out_len": 0,
+      "err_len": 43
+    },
+    "rust": {
+      "rc": 2,
+      "digest": "8805cfc04c4e06c9",
+      "after": {
+        "crlf.txt": "01303d5e13dbbc7a:31",
+        "first.txt": "705ccbb1156307c6:28",
+        "long.txt": "ffaa1b3d932bf7fa:310",
+        "nonl.txt": "ede3989c8be8011f:16"
+      },
+      "out_len": 0,
+      "err_len": 32
+    },
+    "blood": {
+      "rc": 2,
+      "digest": "8805cfc04c4e06c9",
+      "after": {
+        "crlf.txt": "01303d5e13dbbc7a:31",
+        "first.txt": "705ccbb1156307c6:28",
+        "long.txt": "ffaa1b3d932bf7fa:310",
+        "nonl.txt": "ede3989c8be8011f:16"
+      },
+      "out_len": 0,
+      "err_len": 32
+    }
+  },
+  "edit_diff_bigfile": {
+    "python": {
+      "rc": 0,
+      "digest": "a23ea56648c6d96f",
+      "after": {
+        "big.txt": "9489f7bd2b69fd37:1488902"
+      },
+      "out_len": 38,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "a23ea56648c6d96f",
+      "after": {
+        "big.txt": "9489f7bd2b69fd37:1488902"
+      },
+      "out_len": 38,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "a23ea56648c6d96f",
+      "after": {
+        "big.txt": "9489f7bd2b69fd37:1488902"
+      },
+      "out_len": 38,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "a23ea56648c6d96f",
+      "after": {
+        "big.txt": "9489f7bd2b69fd37:1488902"
+      },
+      "out_len": 38,
+      "err_len": 0
+    }
+  },
+  "edit_u16_replace": {
+    "python": {
+      "rc": 0,
+      "digest": "f14b0ae2795f1c5c",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "6184544fd3ddb958:40",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 38,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "f14b0ae2795f1c5c",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "6184544fd3ddb958:40",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 38,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "f14b0ae2795f1c5c",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "6184544fd3ddb958:40",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 38,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "f14b0ae2795f1c5c",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "6184544fd3ddb958:40",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 38,
+      "err_len": 0
+    }
+  },
+  "edit_latin_replace_accent": {
+    "python": {
+      "rc": 0,
+      "digest": "1443447ec1948ace",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "507c90883b0faee4:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 40,
+      "err_len": 0
+    },
+    "go": {
+      "rc": 0,
+      "digest": "1443447ec1948ace",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "507c90883b0faee4:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 40,
+      "err_len": 0
+    },
+    "rust": {
+      "rc": 0,
+      "digest": "1443447ec1948ace",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "507c90883b0faee4:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 40,
+      "err_len": 0
+    },
+    "blood": {
+      "rc": 0,
+      "digest": "1443447ec1948ace",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "507c90883b0faee4:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 40,
+      "err_len": 0
+    }
+  },
+  "edit_latin_strict_fail": {
+    "python": {
+      "rc": 2,
+      "digest": "0eac86786cae76bf",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 0,
+      "err_len": 58
+    },
+    "go": {
+      "rc": 2,
+      "digest": "7dc9bc4d54e2fff9",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 0,
+      "err_len": 57
+    },
+    "rust": {
+      "rc": 2,
+      "digest": "a8be824c368e2930",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 0,
+      "err_len": 73
+    },
+    "blood": {
+      "rc": 2,
+      "digest": "0eac86786cae76bf",
+      "after": {
+        "a.txt": "ddf5d3a0ffbdf998:46",
+        "b.txt": "0e1bd1482edcc2d8:30",
+        "bin.dat": "b93d3ba26e412f43:17",
+        "crlf.txt": "9ee943c1d300e57e:17",
+        "latin.txt": "6728bd1821e84d1b:27",
+        "long.txt": "834c95e433dde7f8:330",
+        "sub/c.txt": "3a7264cdb89e6d54:17",
+        "u16.txt": "3bb1ac677203fb09:46",
+        "u16be.txt": "42c3701eea4d377d:44"
+      },
+      "out_len": 0,
+      "err_len": 58
+    }
+  }
+}

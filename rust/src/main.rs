@@ -61,7 +61,110 @@ fn sha256_compress(h: &mut [u32; 8], chunk: &[u8]) {
         h[7] = h[7].wrapping_add(hh);
     }
 
+#[cfg(windows)]
+struct BcryptFns {
+    open: unsafe extern "system" fn(*mut *mut std::ffi::c_void, *const u16, *const u16, u32) -> i32,
+    get_prop: unsafe extern "system" fn(*mut std::ffi::c_void, *const u16, *mut u8, u32, *mut u32, u32) -> i32,
+    create: unsafe extern "system" fn(*mut std::ffi::c_void, *mut *mut std::ffi::c_void, *mut u8, u32, *mut u8, u32, u32) -> i32,
+    hash_data: unsafe extern "system" fn(*mut std::ffi::c_void, *const u8, u32, u32) -> i32,
+    finish: unsafe extern "system" fn(*mut std::ffi::c_void, *mut u8, u32, u32) -> i32,
+    destroy: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
+    close: unsafe extern "system" fn(*mut std::ffi::c_void, u32) -> i32,
+}
+
+#[cfg(windows)]
+fn bcrypt_fns() -> Option<&'static BcryptFns> {
+    static FNS: std::sync::OnceLock<Option<BcryptFns>> = std::sync::OnceLock::new();
+    FNS.get_or_init(|| unsafe {
+        extern "system" {
+            fn LoadLibraryA(name: *const u8) -> *mut std::ffi::c_void;
+            fn GetProcAddress(module: *mut std::ffi::c_void, name: *const u8) -> *mut std::ffi::c_void;
+        }
+        let module = LoadLibraryA(b"bcrypt.dll\0".as_ptr());
+        if module.is_null() {
+            return None;
+        }
+        macro_rules! sym {
+            ($n:literal, $t:ty) => {{
+                let p = GetProcAddress(module, concat!($n, "\0").as_ptr());
+                if p.is_null() {
+                    return None;
+                }
+                std::mem::transmute::<*mut std::ffi::c_void, $t>(p)
+            }};
+        }
+        Some(BcryptFns {
+            open: sym!("BCryptOpenAlgorithmProvider", unsafe extern "system" fn(*mut *mut std::ffi::c_void, *const u16, *const u16, u32) -> i32),
+            get_prop: sym!("BCryptGetProperty", unsafe extern "system" fn(*mut std::ffi::c_void, *const u16, *mut u8, u32, *mut u32, u32) -> i32),
+            create: sym!("BCryptCreateHash", unsafe extern "system" fn(*mut std::ffi::c_void, *mut *mut std::ffi::c_void, *mut u8, u32, *mut u8, u32, u32) -> i32),
+            hash_data: sym!("BCryptHashData", unsafe extern "system" fn(*mut std::ffi::c_void, *const u8, u32, u32) -> i32),
+            finish: sym!("BCryptFinishHash", unsafe extern "system" fn(*mut std::ffi::c_void, *mut u8, u32, u32) -> i32),
+            destroy: sym!("BCryptDestroyHash", unsafe extern "system" fn(*mut std::ffi::c_void) -> i32),
+            close: sym!("BCryptCloseAlgorithmProvider", unsafe extern "system" fn(*mut std::ffi::c_void, u32) -> i32),
+        })
+    })
+    .as_ref()
+}
+
+#[cfg(windows)]
+fn sha256_hex_bcrypt(data: &[u8]) -> Option<String> {
+    if data.len() > u32::MAX as usize {
+        return None;
+    }
+    let f = bcrypt_fns()?;
+    unsafe {
+        let alg_name: Vec<u16> = "SHA256".encode_utf16().chain([0]).collect();
+        let mut alg: *mut std::ffi::c_void = std::ptr::null_mut();
+        if (f.open)(&mut alg, alg_name.as_ptr(), std::ptr::null(), 0) != 0 {
+            return None;
+        }
+        let prop: Vec<u16> = "ObjectLength".encode_utf16().chain([0]).collect();
+        let mut obj_len: u32 = 0;
+        let mut cb: u32 = 0;
+        let prop_ok = (f.get_prop)(alg, prop.as_ptr(), &mut obj_len as *mut u32 as *mut u8, 4, &mut cb, 0) == 0 && obj_len > 0;
+        if !prop_ok {
+            (f.close)(alg, 0);
+            return None;
+        }
+        let mut obj_buf = vec![0u32; (obj_len as usize + 3) / 4];
+        let mut hash: *mut std::ffi::c_void = std::ptr::null_mut();
+        if (f.create)(alg, &mut hash, obj_buf.as_mut_ptr() as *mut u8, obj_len, std::ptr::null_mut(), 0, 0) != 0 {
+            (f.close)(alg, 0);
+            return None;
+        }
+        let mut ok = true;
+        if !data.is_empty() && (f.hash_data)(hash, data.as_ptr(), data.len() as u32, 0) != 0 {
+            ok = false;
+        }
+        let mut digest = [0u8; 32];
+        if ok && (f.finish)(hash, digest.as_mut_ptr(), 32, 0) != 0 {
+            ok = false;
+        }
+        (f.destroy)(hash);
+        (f.close)(alg, 0);
+        if !ok {
+            return None;
+        }
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            out.push_str(&format!("{:02x}", b));
+        }
+        Some(out)
+    }
+}
+
+#[cfg(not(windows))]
+fn sha256_hex_bcrypt(_data: &[u8]) -> Option<String> {
+    None
+}
+
 fn sha256_hex(data: &[u8]) -> String {
+    #[cfg(windows)]
+    if data.len() >= 8192 {
+        if let Some(s) = sha256_hex_bcrypt(data) {
+            return s;
+        }
+    }
     let mut h: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
@@ -1636,9 +1739,23 @@ fn collect_window_forward<R: BufRead>(
             Err(_) => return Err(()),
         }
         lineno += 1;
-        let text = decode_line(&buf, strip_bom_first && lineno == 1)?;
-        if lineno >= start && end.map_or(true, |e| lineno <= e) {
+        let in_window = lineno >= start && end.map_or(true, |e| lineno <= e);
+        if in_window {
+            let text = decode_line(&buf, strip_bom_first && lineno == 1)?;
             out.push(text);
+        } else {
+            // Validate-only for skipped lines: allocation-free, but any
+            // invalid line up to the window end still falls back whole-file.
+            let bytes = buf.strip_suffix(b"\n").unwrap_or(&buf);
+            let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+            let bytes = if strip_bom_first && lineno == 1 {
+                bytes.strip_prefix(BOM).unwrap_or(bytes)
+            } else {
+                bytes
+            };
+            if std::str::from_utf8(bytes).is_err() {
+                return Err(());
+            }
         }
         if let Some(e) = end {
             if lineno >= e {
@@ -1666,23 +1783,58 @@ fn collect_all_lines<R: BufRead>(reader: &mut R, strip_bom_first: bool) -> Resul
     Ok(out)
 }
 
+fn find_newline_from(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let x = w ^ 0x0a0a_0a0a_0a0a_0a0au64;
+        let hit = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+        if hit != 0 {
+            return Some(i + (hit.trailing_zeros() / 8) as usize);
+        }
+        i += 8;
+    }
+    bytes[i..].iter().position(|&b| b == b'\n').map(|p| i + p)
+}
+
 // Byte offset just past the count-th newline at/after `from` (len if fewer).
 fn byte_offset_after_nlines(bytes: &[u8], from: usize, count: usize) -> usize {
     if count == 0 {
         return from;
     }
-    let mut seen = 0usize;
-    let mut i = from;
+    let mut pos = from;
+    for _ in 0..count {
+        match find_newline_from(bytes, pos) {
+            Some(p) => pos = p + 1,
+            None => return bytes.len(),
+        }
+    }
+    pos
+}
+
+fn count_lines_bytes(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let x = w ^ 0x0a0a_0a0a_0a0a_0a0au64;
+        let hit = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+        n += hit.count_ones() as usize;
+        i += 8;
+    }
     while i < bytes.len() {
         if bytes[i] == b'\n' {
-            seen += 1;
-            if seen == count {
-                return i + 1;
-            }
+            n += 1;
         }
         i += 1;
     }
-    bytes.len()
+    if bytes[bytes.len() - 1] != b'\n' {
+        n += 1;
+    }
+    n
 }
 
 // Start offset of the last n lines within `bytes` (slice-relative).
@@ -1863,7 +2015,7 @@ fn read_from_raw_windowed(
             }
             let sb = byte_offset_after_nlines(raw, bom, (start - 1).max(0) as usize);
             let eb = match end {
-                Some(e) => byte_offset_after_nlines(raw, bom, e.max(0) as usize),
+                Some(e) => byte_offset_after_nlines(raw, sb, (e - (start - 1).max(0)).max(0) as usize),
                 None => raw.len(),
             };
             match std::str::from_utf8(&raw[sb..eb]) {
@@ -2542,7 +2694,7 @@ fn rx_search(rx: &Rx, line: &str, icase: bool) -> bool {
 // ---------------- capture-aware matcher (regex replace, v6) ----------------
 // Priority-ordered ends: alternation left-to-right, greedy/lazy repeats per
 // their marker; a sequence fold preserves lexicographic backtracking order.
-type Caps = Vec<Option<(usize, usize)>>;
+type Caps = std::rc::Rc<Vec<Option<(usize, usize)>>>;
 
 fn dedup_states(states: Vec<(usize, Caps)>) -> Vec<(usize, Caps)> {
     let mut out: Vec<(usize, Caps)> = Vec::new();
@@ -2628,7 +2780,7 @@ fn node_ends_cap(node: &Node, txt: &[char], pos: usize, caps: &Caps) -> Vec<(usi
             let mut out: Vec<(usize, Caps)> = Vec::new();
             for (end, mut c2) in rx_ends_cap(inner, txt, pos, caps) {
                 if *index >= 1 && *index < c2.len() {
-                    c2[*index] = Some((pos, end));
+                    std::rc::Rc::make_mut(&mut c2)[*index] = Some((pos, end));
                 }
                 out.push((end, c2));
             }
@@ -2817,6 +2969,49 @@ fn normalize_unsupported(e: String) -> String {
     }
 }
 
+fn rx_prefix_literals(rx: &Rx) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for alt in &rx.alts {
+        let mut lit = String::new();
+        let mut iter = alt.iter();
+        let mut nodes: Vec<&Node> = Vec::new();
+        for n in &mut iter {
+            nodes.push(n);
+        }
+        let mut i = 0usize;
+        while i < nodes.len() {
+            match nodes[i] {
+                Node::Start | Node::WordBoundary(_) | Node::LookAhead(..) | Node::LookBehind(..) => i += 1,
+                _ => break,
+            }
+        }
+        let mut ok = true;
+        while i < nodes.len() {
+            let n = nodes[i];
+            if let Some(c) = node_single_char(n) {
+                lit.push(c);
+                i += 1;
+                continue;
+            }
+            if let Node::Repeat { node, min, .. } = n {
+                if *min >= 1 {
+                    if let Some(c) = node_single_char(node) {
+                        lit.push(c);
+                        break;
+                    }
+                }
+            }
+            ok = false;
+            break;
+        }
+        if !ok || lit.is_empty() {
+            return None;
+        }
+        out.push(lit);
+    }
+    Some(out)
+}
+
 fn apply_regex(
     text: &str,
     pattern: &str,
@@ -2836,16 +3031,41 @@ fn apply_regex(
     }
     let tokens = parse_repl_tokens(&repl_n, ngroups, &names)?;
     let txt: Vec<char> = text.chars().collect();
-    let empty_caps: Caps = vec![None; ngroups + 1];
+    let empty_caps: Caps = std::rc::Rc::new(vec![None; ngroups + 1]);
     let mut matches: Vec<(usize, usize, Caps)> = Vec::new();
+    let cand_starts: Option<Vec<usize>> = rx_prefix_literals(&rx).map(|lits| {
+        let byte_pos: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
+        let mut offs: Vec<usize> = Vec::new();
+        for lit in &lits {
+            for (b, _) in text.match_indices(lit.as_str()) {
+                offs.push(b);
+            }
+        }
+        offs.sort_unstable();
+        offs.dedup();
+        offs.into_iter().filter_map(|b| byte_pos.binary_search(&b).ok()).collect()
+    });
     let mut search_from = 0usize;
     while search_from <= txt.len() {
         let mut found_match: Option<(usize, usize, Caps)> = None;
-        for start in search_from..=txt.len() {
-            let ends = rx_ends_cap(&rx, &txt, start, &empty_caps);
-            if let Some((end, caps)) = ends.into_iter().next() {
-                found_match = Some((start, end, caps));
-                break;
+        match &cand_starts {
+            Some(cands) => {
+                for &start in cands.iter().filter(|&&s| s >= search_from) {
+                    let ends = rx_ends_cap(&rx, &txt, start, &empty_caps);
+                    if let Some((end, caps)) = ends.into_iter().next() {
+                        found_match = Some((start, end, caps));
+                        break;
+                    }
+                }
+            }
+            None => {
+                for start in search_from..=txt.len() {
+                    let ends = rx_ends_cap(&rx, &txt, start, &empty_caps);
+                    if let Some((end, caps)) = ends.into_iter().next() {
+                        found_match = Some((start, end, caps));
+                        break;
+                    }
+                }
             }
         }
         let (s, e, caps) = match found_match {
@@ -2902,6 +3122,99 @@ fn is_literal_pattern(p: &str) -> bool {
     })
 }
 
+fn node_single_char(n: &Node) -> Option<char> {
+    match n {
+        Node::Char(c) => Some(*c),
+        Node::Class { neg, ranges, kinds } if !*neg && kinds.is_empty() && ranges.len() == 1 && ranges[0].0 == ranges[0].1 => {
+            Some(ranges[0].0)
+        }
+        _ => None,
+    }
+}
+
+fn seq_longest_literal(nodes: &[Node]) -> String {
+    fn flush(cur: &mut String, best: &mut String) {
+        if cur.chars().count() > best.chars().count() {
+            *best = std::mem::take(cur);
+        } else {
+            cur.clear();
+        }
+    }
+    fn consider(cand: String, best: &mut String) {
+        if cand.chars().count() > best.chars().count() {
+            *best = cand;
+        }
+    }
+    let mut best = String::new();
+    let mut cur = String::new();
+    for n in nodes {
+        match n {
+            Node::Char(c) => cur.push(*c),
+            Node::Class { .. } if node_single_char(n).is_some() => cur.push(node_single_char(n).unwrap()),
+            Node::Repeat { node, min, .. } if *min >= 1 => {
+                if let Some(c) = node_single_char(node) {
+                    cur.push(c);
+                    flush(&mut cur, &mut best);
+                } else {
+                    flush(&mut cur, &mut best);
+                    if let Node::Group { inner, .. } = &**node {
+                        if inner.alts.len() == 1 {
+                            consider(seq_longest_literal(&inner.alts[0]), &mut best);
+                        }
+                    }
+                }
+            }
+            Node::Group { inner, .. } => {
+                flush(&mut cur, &mut best);
+                if inner.alts.len() == 1 {
+                    consider(seq_longest_literal(&inner.alts[0]), &mut best);
+                }
+            }
+            Node::Start | Node::End | Node::WordBoundary(_) | Node::LookAhead(..) | Node::LookBehind(..) => {}
+            _ => flush(&mut cur, &mut best),
+        }
+    }
+    flush(&mut cur, &mut best);
+    best
+}
+
+fn rx_required_literals(rx: &Rx) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for alt in &rx.alts {
+        let lit = seq_longest_literal(alt);
+        if lit.is_empty() {
+            return None;
+        }
+        out.push(lit);
+    }
+    Some(out)
+}
+
+fn grep_line_span(text: &str, start: usize) -> (usize, usize) {
+    match text[start..].find('\n') {
+        Some(r) => {
+            let nl = start + r;
+            let mut e = nl;
+            if e > start && text.as_bytes()[e - 1] == b'\r' {
+                e -= 1;
+            }
+            (e, nl + 1)
+        }
+        None => (text.len(), text.len()),
+    }
+}
+
+fn advance_line(text: &str, line_no: &mut usize, line_start: &mut usize, hit: usize) -> (usize, usize, usize, usize) {
+    loop {
+        let (e, ns) = grep_line_span(text, *line_start);
+        if hit < ns || ns >= text.len() {
+            return (*line_no, *line_start, e, ns);
+        }
+        *line_no += 1;
+        *line_start = ns;
+    }
+}
+
 fn core_grep(
     pattern: &str,
     files: &[String],
@@ -2923,14 +3236,15 @@ fn core_grep(
             Err(_) => continue,
         };
         let enc = sniff_enc(&raw);
-        let text: String = if enc == Enc::Utf8 {
+        let text_cow: Cow<'_, str> = if enc == Enc::Utf8 {
             let upto = raw.len().min(8192);
             if raw[..upto].contains(&0) {
                 skipped.push(path.clone());
                 continue;
             }
-            match decode_strict(&raw, path) {
-                Ok((t, _)) => t,
+            let bytes: &[u8] = if raw.starts_with(BOM) { &raw[BOM.len()..] } else { &raw[..] };
+            match std::str::from_utf8(bytes) {
+                Ok(s) => Cow::Borrowed(s),
                 Err(_) => {
                     skipped.push(path.clone());
                     continue;
@@ -2938,7 +3252,7 @@ fn core_grep(
             }
         } else if enc == Enc::Latin1 {
             match decode_strict(&raw, path) {
-                Ok((t, _)) => t,
+                Ok((t, _)) => Cow::Owned(t),
                 Err(_) => {
                     skipped.push(path.clone());
                     continue;
@@ -2951,7 +3265,7 @@ fn core_grep(
                         skipped.push(path.clone());
                         continue;
                     }
-                    t
+                    Cow::Owned(t)
                 }
                 Err(_) => {
                     skipped.push(path.clone());
@@ -2959,19 +3273,76 @@ fn core_grep(
                 }
             }
         };
-        for (i, line) in text.lines().enumerate() {
-            let matched = if literal {
-                line.contains(pattern)
-            } else {
-                rx_search(rx.as_ref().unwrap(), line, ignore_case)
-            };
-            if matched {
+        let text: &str = &text_cow;
+        let mut handled = false;
+        if literal && !pattern.contains('\n') {
+            handled = true;
+            let mut pos = 0usize;
+            let mut line_no = 1usize;
+            let mut line_start = 0usize;
+            while pos < text.len() {
+                let rel = match text[pos..].find(pattern) {
+                    Some(r) => r,
+                    None => break,
+                };
+                let hit = pos + rel;
+                let (ln, ls, le, ns) = advance_line(text, &mut line_no, &mut line_start, hit);
                 if max_matches > 0 && out.len() >= max_matches {
                     truncated = true;
                     break 'outer;
                 }
+                let line = &text[ls..le];
                 let shown = if full { line.to_string() } else { elide_line(line) };
-                out.push(format!("{path}:{}:{}", i + 1, shown));
+                out.push(format!("{path}:{}:{}", ln, shown));
+                pos = ns;
+            }
+        } else if !literal && !ignore_case {
+            if let Some(lits) = rx_required_literals(rx.as_ref().unwrap()) {
+                handled = true;
+                let mut hits: Vec<usize> = Vec::new();
+                for lit in &lits {
+                    for (off, _) in text.match_indices(lit.as_str()) {
+                        hits.push(off);
+                    }
+                }
+                hits.sort_unstable();
+                hits.dedup();
+                let mut line_no = 1usize;
+                let mut line_start = 0usize;
+                let mut last_line = 0usize;
+                for hit in hits {
+                    let (ln, ls, le, _ns) = advance_line(text, &mut line_no, &mut line_start, hit);
+                    if ln == last_line {
+                        continue;
+                    }
+                    last_line = ln;
+                    let line = &text[ls..le];
+                    if rx_search(rx.as_ref().unwrap(), line, false) {
+                        if max_matches > 0 && out.len() >= max_matches {
+                            truncated = true;
+                            break 'outer;
+                        }
+                        let shown = if full { line.to_string() } else { elide_line(line) };
+                        out.push(format!("{path}:{}:{}", ln, shown));
+                    }
+                }
+            }
+        }
+        if !handled {
+            for (i, line) in text.lines().enumerate() {
+                let matched = if literal {
+                    line.contains(pattern)
+                } else {
+                    rx_search(rx.as_ref().unwrap(), line, ignore_case)
+                };
+                if matched {
+                    if max_matches > 0 && out.len() >= max_matches {
+                        truncated = true;
+                        break 'outer;
+                    }
+                    let shown = if full { line.to_string() } else { elide_line(line) };
+                    out.push(format!("{path}:{}:{}", i + 1, shown));
+                }
             }
         }
     }
@@ -3066,7 +3437,11 @@ fn walk_files_rel(base: &str) -> Vec<(String, String)> {
                 }
                 rec(&path, base, out);
             } else {
-                let is_file = std::fs::metadata(&path).map(|m| m.is_file()).unwrap_or(false);
+                let is_file = match entry.file_type() {
+                    Ok(t) if t.is_symlink() => std::fs::metadata(&path).map(|m| m.is_file()).unwrap_or(false),
+                    Ok(t) => t.is_file(),
+                    Err(_) => std::fs::metadata(&path).map(|m| m.is_file()).unwrap_or(false),
+                };
                 if is_file {
                     if let Ok(rel) = path.strip_prefix(base) {
                         let rel_s = rel.to_string_lossy().replace('\\', "/");
@@ -3090,9 +3465,8 @@ enum FnTok {
 
 // Case-insensitive fnmatch over a whole string (`*` spans `/`, as in Python
 // fnmatchcase): `*`, `?`, `[...]` with `[!...]` negation.
-fn fnmatch_ci(pattern: &str, text: &str) -> bool {
+fn fnmatch_compile(pattern: &str) -> Vec<FnTok> {
     let p: Vec<char> = pattern.to_lowercase().chars().collect();
-    let t: Vec<char> = text.to_lowercase().chars().collect();
     let mut toks: Vec<FnTok> = Vec::new();
     let mut i = 0usize;
     while i < p.len() {
@@ -3147,6 +3521,10 @@ fn fnmatch_ci(pattern: &str, text: &str) -> bool {
             }
         }
     }
+    toks
+}
+
+fn fnmatch_match(toks: &[FnTok], t: &[char]) -> bool {
     fn rec(
         toks: &[FnTok],
         t: &[char],
@@ -3177,10 +3555,29 @@ fn fnmatch_ci(pattern: &str, text: &str) -> bool {
     rec(&toks, &t, 0, 0, &mut HashMap::new())
 }
 
-fn glob_segs_match(psegs: &[String], tsegs: &[String]) -> bool {
+fn fnmatch_ci(pattern: &str, text: &str) -> bool {
+    let toks = fnmatch_compile(pattern);
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    fnmatch_match(&toks, &t)
+}
+
+fn fnmatch_match_str(toks: &[FnTok], text: &str) -> bool {
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    fnmatch_match(toks, &t)
+}
+
+fn glob_compile_segs(segs: &[String]) -> Vec<Option<Vec<FnTok>>> {
+    segs.iter().map(|s| if s == "**" { None } else { Some(fnmatch_compile(s)) }).collect()
+}
+
+fn glob_tsegs(rel: &str) -> Vec<Vec<char>> {
+    rel.split('/').map(|s| s.chars().flat_map(|c| c.to_lowercase()).collect()).collect()
+}
+
+fn glob_segs_match_c(psegs: &[Option<Vec<FnTok>>], tsegs: &[Vec<char>]) -> bool {
     fn rec(
-        psegs: &[String],
-        tsegs: &[String],
+        psegs: &[Option<Vec<FnTok>>],
+        tsegs: &[Vec<char>],
         i: usize,
         j: usize,
         memo: &mut HashMap<(usize, usize), bool>,
@@ -3190,11 +3587,11 @@ fn glob_segs_match(psegs: &[String], tsegs: &[String]) -> bool {
         }
         let res = if i >= psegs.len() {
             j >= tsegs.len()
-        } else if psegs[i] == "**" {
+        } else if psegs[i].is_none() {
             (j..=tsegs.len()).any(|k| rec(psegs, tsegs, i + 1, k, memo))
         } else if j >= tsegs.len() {
             false
-        } else if !fnmatch_ci(&psegs[i], &tsegs[j]) {
+        } else if !fnmatch_match(psegs[i].as_ref().unwrap(), &tsegs[j]) {
             false
         } else {
             rec(psegs, tsegs, i + 1, j + 1, memo)
@@ -3228,14 +3625,15 @@ fn core_glob(patterns: &[String], root: &str) -> Vec<String> {
                     (segs[..segs.len() - 1].to_vec(), segs[segs.len() - 1..].to_vec())
                 }
             };
-            let slow: Vec<String> = suffix_segs
+            let slow_src: Vec<String> = suffix_segs
                 .iter()
                 .filter(|s| !s.is_empty())
-                .map(|s| s.to_lowercase())
+                .map(|s| s.to_string())
                 .collect();
-            if slow.is_empty() {
+            if slow_src.is_empty() {
                 continue;
             }
+            let slow = glob_compile_segs(&slow_src);
             let nonempty: Vec<&str> = prefix.iter().filter(|s| !s.is_empty()).copied().collect();
             let mut base = if pat.starts_with("//") {
                 format!("//{}", nonempty.join("/"))
@@ -3252,8 +3650,8 @@ fn core_glob(patterns: &[String], root: &str) -> Vec<String> {
                 base = "/".to_string();
             }
             for (full, rel) in walk_files_rel(&base) {
-                let tsegs: Vec<String> = rel.split('/').map(|s| s.to_lowercase()).collect();
-                if glob_segs_match(&slow, &tsegs) {
+                let tsegs = glob_tsegs(&rel);
+                if glob_segs_match_c(&slow, &tsegs) {
                     results.insert(full.replace('\\', "/"));
                 }
             }
@@ -3288,10 +3686,10 @@ fn core_glob(patterns: &[String], root: &str) -> Vec<String> {
             } else {
                 (root_s.to_string(), String::new())
             };
-            let slow: Vec<String> = segs.iter().map(|s| s.to_lowercase()).collect();
+            let slow = glob_compile_segs(&segs);
             for (_full, rel) in walk_files_rel(&base) {
-                let tsegs: Vec<String> = rel.split('/').map(|s| s.to_lowercase()).collect();
-                if glob_segs_match(&slow, &tsegs) {
+                let tsegs = glob_tsegs(&rel);
+                if glob_segs_match_c(&slow, &tsegs) {
                     results.insert(format!("{prefix_out}{rel}"));
                 }
             }
@@ -3309,10 +3707,11 @@ fn expand_grep_paths(paths: &[String], glob_pat: Option<&str>) -> Vec<String> {
             }
             let mut collected = walk_files_rel(sp);
             collected.sort_by(|a, b| a.1.cmp(&b.1));
+            let g_toks = glob_pat.map(|g| fnmatch_compile(g));
             for (full, rel) in collected {
-                if let Some(g) = glob_pat {
+                if let Some(gt) = &g_toks {
                     let fname = rel.rsplit('/').next().unwrap_or(&rel);
-                    if !fnmatch_ci(g, fname) && !fnmatch_ci(g, &rel) {
+                    if !fnmatch_match_str(gt, fname) && !fnmatch_match_str(gt, &rel) {
                         continue;
                     }
                 }
@@ -3612,6 +4011,22 @@ fn truncate_chars(s: &str, n: usize) -> String {
     }
 }
 
+#[cfg(windows)]
+fn terminate_pid(pid: u32) {
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+        fn TerminateProcess(handle: *mut std::ffi::c_void, code: u32) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    unsafe {
+        let h = OpenProcess(0x0001, 0, pid);
+        if !h.is_null() {
+            TerminateProcess(h, 1);
+            CloseHandle(h);
+        }
+    }
+}
+
 fn core_run(op: &Value) -> Res<String> {
     let timeout_secs: u64 = match op.get("timeout") {
         Some(Value::Number(n)) => n.as_f64().map(|f| f.max(0.0) as u64).unwrap_or(120),
@@ -3692,21 +4107,42 @@ fn core_run(op: &Value) -> Res<String> {
             let _ = tx_err.send(buf);
         });
     }
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(5));
+    let status: Option<std::process::ExitStatus>;
+    #[cfg(windows)]
+    {
+        let pid = child.id();
+        let (tx_status, rx_status) = mpsc::channel::<std::io::Result<std::process::ExitStatus>>();
+        std::thread::spawn(move || {
+            let _ = tx_status.send(child.wait());
+        });
+        status = match rx_status.recv_timeout(Duration::from_secs(timeout_secs)) {
+            Ok(Ok(s)) => Some(s),
+            Ok(Err(e)) => return Err(format!("run: {e}")),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                terminate_pid(pid);
+                None
             }
-            Err(e) => return Err(format!("run: {e}")),
-        }
-    };
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+        };
+    }
+    #[cfg(not(windows))]
+    {
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break Some(s),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(format!("run: {e}")),
+            }
+        };
+    }
     if let Some(h) = stdin_handle {
         let _ = h.join();
     }
@@ -4534,7 +4970,14 @@ fn execute_op(req: &Value, cache: Option<&Arc<Mutex<ReadCache>>>) -> Res<String>
                 let entry = ReadCacheEntry {
                     sha256: sha,
                     out: out.clone(),
-                    lines: out.lines().count(),
+                    lines: if sniff_enc(&raw) == Enc::Utf8 {
+                        count_lines_bytes(&raw)
+                    } else {
+                        match decode_strict(&raw, &path) {
+                            Ok((t, _)) => t.lines().count(),
+                            Err(_) => out.lines().count(),
+                        }
+                    },
                     mtime_ns: statkey.map(|(m, _)| m).unwrap_or(0),
                     size: raw.len() as u64,
                 };
@@ -4860,8 +5303,8 @@ fn cmd_replace(args: &[String]) -> i32 {
     if let Err(e) = check_json(&file, &result) {
         return cli_fail(&format!("JSON parse error, file untouched: {e}"));
     }
-    if let Err(e) = encode_text(&result, enc) {
-        return cli_fail(&format!("{file}: {e}; file untouched"));
+    if enc == Enc::Latin1 && result.chars().any(|c| (c as u32) > 0xFF) {
+        return cli_fail(&format!("{file}: cannot encode as latin-1 text; file untouched"));
     }
     if parsed.has("dry-run") {
         println!("{file}: dry-run OK, {found} replacement(s) would apply");
@@ -4927,8 +5370,8 @@ fn cmd_regex(args: &[String]) -> i32 {
     if let Err(e) = check_json(&file, &result) {
         return cli_fail(&format!("JSON parse error, file untouched: {e}"));
     }
-    if let Err(e) = encode_text(&result, enc) {
-        return cli_fail(&format!("{file}: {e}; file untouched"));
+    if enc == Enc::Latin1 && result.chars().any(|c| (c as u32) > 0xFF) {
+        return cli_fail(&format!("{file}: cannot encode as latin-1 text; file untouched"));
     }
     if parsed.has("dry-run") {
         print!("{}", unified_diff(&file, &text, &result, false));

@@ -76,15 +76,35 @@ def _clean_decode_msg(exc):
     return "cannot decode as utf-8 text"
 
 
-def decode_strict(raw, path):
-    enc = sniff_encoding(raw)
+def decode_once(raw):
+    """Single-decode sniff+decode: (text, enc). Raises UnicodeDecodeError
+    exactly where sniff_encoding reports utf-8/utf-16 and decode_raw
+    would fail (BOM8-invalid body, NUL8k-invalid, truncated UTF-16)."""
+    if raw.startswith(_UTF16_LE_BOM):
+        return raw[len(_UTF16_LE_BOM):].decode("utf-16-le"), "utf-16-le"
+    if raw.startswith(_UTF16_BE_BOM):
+        return raw[len(_UTF16_BE_BOM):].decode("utf-16-be"), "utf-16-be"
+    if raw.startswith(BOM):
+        return decode_raw(raw, "utf-8")
     try:
-        text, _ = decode_raw(raw, enc)
+        return raw.decode("utf-8"), "utf-8"
     except UnicodeDecodeError:
-        if enc.startswith("utf-16"):
-            raise OpError(f"{path}: cannot decode as utf-16 text")
-        raise OpError(f"{path}: cannot decode as utf-8 text")
-    return text, enc
+        if b"\x00" in raw[:8192]:
+            raise
+        return raw.decode("latin-1"), "latin-1"
+
+
+def _decode_fail_msg(raw, path):
+    if raw.startswith(_UTF16_LE_BOM) or raw.startswith(_UTF16_BE_BOM):
+        return f"{path}: cannot decode as utf-16 text"
+    return f"{path}: cannot decode as utf-8 text"
+
+
+def decode_strict(raw, path):
+    try:
+        return decode_once(raw)
+    except UnicodeDecodeError:
+        raise OpError(_decode_fail_msg(raw, path))
 
 
 def encode_text(text, enc):
@@ -103,17 +123,15 @@ def encode_text(text, enc):
 
 
 def decode_clean(raw, path):
-    enc = sniff_encoding(raw)
-    if enc == "utf-8":
-        if b"\x00" in raw[:8192]:
+    try:
+        text, enc = decode_once(raw)
+    except UnicodeDecodeError:
+        if not (raw.startswith(_UTF16_LE_BOM) or raw.startswith(_UTF16_BE_BOM)) and b"\x00" in raw[:8192]:
             raise OpError(f"{path}: binary file (refusing to decode as text)")
-        text, _ = decode_strict(raw, path)
-        return text, enc
-    if enc == "latin-1":
-        text, _ = decode_strict(raw, path)
-        return text, enc
-    text, _ = decode_strict(raw, path)
-    if "\x00" in text:
+        raise OpError(_decode_fail_msg(raw, path))
+    if enc == "utf-8" and b"\x00" in raw[:8192]:
+        raise OpError(f"{path}: binary file (refusing to decode as text)")
+    if enc.startswith("utf-16") and "\x00" in text:
         raise OpError(f"{path}: binary file (refusing to decode as text)")
     return text, enc
 
@@ -454,12 +472,14 @@ def apply_regex(text, pattern, repl, count_spec, nl):
                 parts.append(got if got is not None else "")
         return "".join(parts)
 
-    found = sum(1 for _ in rx.finditer(text))
-    if not count_ok(found, count_spec):
+    if len(tokens) == 1 and tokens[0][0] == "lit" and "\\" not in tokens[0][1]:
+        cur, made = rx.subn(tokens[0][1], text)
+    else:
+        cur, made = rx.subn(_fn, text)
+    if not count_ok(made, count_spec):
         kind, n = count_spec
         want = "any" if kind == "any" else (f">={n}" if kind == "min" else str(n))
-        raise OpError(f"count guard failed (expected {want}, found {found})")
-    cur, made = rx.subn(_fn, text)
+        raise OpError(f"count guard failed (expected {want}, found {made})")
     return cur, made
 
 
@@ -770,12 +790,12 @@ def core_check(files):
             bad += 1
             continue
         bom = has_bom(raw)
-        enc = sniff_encoding(raw)
         try:
-            text, _ = decode_raw(raw, enc)
+            text, enc = decode_once(raw)
             decodable = True
         except UnicodeDecodeError:
             text = None
+            enc = "utf-8"
             decodable = False
         if decodable:
             nl = "CRLF" if "\r\n" in text else "LF"
@@ -865,6 +885,61 @@ def _stream_prefix(fh, need_nl):
     return b"".join(chunks)
 
 
+def _stream_window(fh, win_start, win_end):
+    """Chunked forward window: validate every read byte with an incremental
+    UTF-8 decoder, count newlines per chunk in C, retain only chunks from
+    the window-start line onward. _ReadFallback on any exotic break byte
+    before the window end, preserving whole-read splitlines semantics."""
+    import codecs
+
+    fh.seek(0)
+    dec = codecs.getincrementaldecoder("utf-8")("strict")
+    kept = []
+    nl = 0
+    pos = 0
+    start_byte = None
+    end_byte = None
+    while True:
+        chunk = fh.read(262144)
+        if not chunk:
+            break
+        try:
+            dec.decode(chunk)
+        except UnicodeDecodeError:
+            raise _ReadFallback
+        if _exotic_breaks_present(chunk):
+            raise _ReadFallback
+        c = chunk.count(b"\n")
+        if start_byte is None and nl + c >= win_start - 1:
+            p = 0
+            for _ in range((win_start - 1) - nl):
+                p = chunk.find(b"\n", p) + 1
+            start_byte = pos + p
+            kept.append(chunk[p:])
+        elif start_byte is not None:
+            kept.append(chunk)
+        if win_end is not None and end_byte is None and nl + c >= win_end:
+            p = 0
+            for _ in range(win_end - nl):
+                p = chunk.find(b"\n", p) + 1
+            end_byte = pos + p
+            break
+        nl += c
+        pos += len(chunk)
+    try:
+        dec.decode(b"", final=True)
+    except UnicodeDecodeError:
+        raise _ReadFallback
+    if start_byte is None:
+        return []
+    if end_byte is not None and end_byte <= start_byte:
+        return []
+    data = b"".join(kept)
+    if end_byte is not None:
+        data = data[:end_byte - start_byte]
+    return _decode_window(data).splitlines()
+
+
 def _stream_tail(fh, n):
     if n <= 0:
         return b""
@@ -913,22 +988,102 @@ def core_read(path, head=None, tail=None, lines=None, full=False, meta=None):
                 ls_all = text.splitlines()
                 ls = ls_all[-tail_n:] if tail_n > 0 else []
             else:
-                # Negative bounds slice from EOF in the whole read, so they
-                # need the full stream; zero collects nothing (guard above
-                # has already run, matching whole-read refusal order).
-                if win_end is None or win_end < 0:
-                    need_nl = float("inf")
+                if win_end is not None and win_end < 0:
+                    text = _decode_window(_stream_prefix(fh, float("inf")))
+                    ls = text.splitlines()[win_start - 1:win_end]
                 elif win_end == 0:
-                    need_nl = 0
+                    ls = []
                 else:
-                    need_nl = win_end
-                text = _decode_window(_stream_prefix(fh, need_nl))
-                ls = text.splitlines()[win_start - 1:win_end]
+                    ls = _stream_window(fh, win_start, win_end)
     except _ReadFallback:
         return _core_read_whole(path, head, tail, lines, full=full)
     if not full:
         ls = [_elide_line(line) for line in ls]
     return "\n".join(ls) + ("\n" if ls else "")
+
+
+_IDENTITY_TABLE = bytes(range(256))
+_EXOTIC_DEL = bytes(b for b in range(256) if b not in (0x0B, 0x0C, 0x0D, 0x1C, 0x1D, 0x1E, 0xC2, 0x85, 0xE2, 0x80, 0xA8, 0xA9))
+_EXOTIC_DEL_NCR = bytes(b for b in range(256) if b not in (0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0xC2, 0x85, 0xE2, 0x80, 0xA8, 0xA9))
+_EXOTIC_SINGLES = b"\x0b\x0c\x1c\x1d\x1e"
+_EXOTIC_SINGLES_CR = b"\x0b\x0c\x1c\x1d\x1e\r"
+
+
+def _exotic_breaks_present(raw, include_cr=True):
+    # One C translate pass keeps only exotic-candidate bytes; multi-byte
+    # U+0085/U+2028/U+2029 sequences are then confirmed with `in` probes.
+    kept = raw.translate(_IDENTITY_TABLE, delete=_EXOTIC_DEL if include_cr else _EXOTIC_DEL_NCR)
+    if not kept:
+        return False
+    singles = _EXOTIC_SINGLES_CR if include_cr else _EXOTIC_SINGLES
+    for b in singles:
+        if b in kept:
+            return True
+    return b"\xc2\x85" in raw or b"\xe2\x80\xa8" in raw or b"\xe2\x80\xa9" in raw
+
+
+def _re_bytes_ok(pattern):
+    """Conservative allowlist for whole-content bytes-regex grep: no anchors,
+    no boundary/space classes, no lookarounds, no DOTALL/MULTILINE flags, no
+    literal newline/carriage-return in the pattern. Anything else falls back
+    to the per-line str oracle."""
+    if not pattern.isascii() or "\n" in pattern or "\r" in pattern:
+        return False
+    i = 0
+    n = len(pattern)
+    in_class = False
+    while i < n:
+        c = pattern[i]
+        if c == "\\":
+            if i + 1 >= n:
+                return False
+            nxt = pattern[i + 1]
+            if nxt in "AZbBsSnrN":
+                return False
+            if nxt == "x" and pattern[i + 2:i + 4].lower() in ("0a", "0d"):
+                return False
+            i += 2
+            continue
+        if c == "[":
+            in_class = True
+        elif c == "]":
+            in_class = False
+        elif not in_class and c in "^$":
+            return False
+        elif not in_class and c == "(" and pattern[i + 1:i + 2] == "?":
+            nxt = pattern[i + 2:i + 3]
+            if nxt in ("=", "!", "("):
+                return False
+            if nxt == "<" and pattern[i + 3:i + 4] in ("=", "!"):
+                return False
+            if nxt == "#":
+                return False
+            if nxt not in ("P", ":"):
+                j = i + 2
+                flags = []
+                while j < n and pattern[j] not in ":)":
+                    flags.append(pattern[j])
+                    j += 1
+                flags = "".join(flags)
+                if "s" in flags or "m" in flags or "(" in flags:
+                    return False
+        i += 1
+    return True
+
+
+_RE_BYTES_CACHE = {}
+
+
+def _bytes_rx(pat, icase):
+    key = (pat, icase)
+    r = _RE_BYTES_CACHE.get(key)
+    if r is None:
+        import re
+
+        r = re.compile(pat.encode("ascii"), re.IGNORECASE if icase else 0)
+        if len(_RE_BYTES_CACHE) < 64:
+            _RE_BYTES_CACHE[key] = r
+    return r
 
 
 def _grep_scan(args):
@@ -938,21 +1093,92 @@ def _grep_scan(args):
             raw = fh.read()
     except OSError:
         return [], []
-    enc = sniff_encoding(raw)
+    if needle is not None and needle.isascii() and "\n" not in needle and "\r" not in needle \
+            and not raw.startswith(_UTF16_LE_BOM) and not raw.startswith(_UTF16_BE_BOM) \
+            and not raw.startswith(BOM) and b"\x00" not in raw[:8192] \
+            and not _exotic_breaks_present(raw):
+        if not raw:
+            return [], []
+        nb = needle.encode("ascii")
+        hits = []
+        n = len(raw)
+        pos = 0
+        counted_to = 0
+        line_no = 1
+        while pos <= n:
+            idx = raw.find(nb, pos)
+            if idx < 0 or idx >= n:
+                break
+            line_no += raw.count(b"\n", counted_to, idx)
+            counted_to = idx
+            ls = raw.rfind(b"\n", 0, idx) + 1
+            le = raw.find(b"\n", idx)
+            if le < 0:
+                le = n
+            lb = raw[ls:le]
+            try:
+                line = lb.decode("utf-8")
+            except UnicodeDecodeError:
+                line = lb.decode("latin-1")
+            hits.append((path, line_no, line))
+            if len(hits) >= max_hits:
+                break
+            pos = le + 1
+        return hits, []
+    if rx is not None:
+        pat = rx.pattern
+        if pat.isascii() and _re_bytes_ok(pat) and raw.isascii() \
+                and not raw.startswith(_UTF16_LE_BOM) and not raw.startswith(_UTF16_BE_BOM) \
+                and not raw.startswith(BOM) and b"\x00" not in raw[:8192] \
+                and raw.count(b"\r") == raw.count(b"\r\n") \
+                and not _exotic_breaks_present(raw, include_cr=False):
+            import re as _re
+
+            try:
+                rxb = _bytes_rx(pat, bool(rx.flags & _re.IGNORECASE))
+            except _re.error:
+                rxb = None
+            if rxb is not None:
+                hits = []
+                counted_to = 0
+                breaks = 0
+                last_line = 0
+                n = len(raw)
+                fell_back = False
+                for m in rxb.finditer(raw):
+                    g = m.group()
+                    if b"\n" in g or b"\r" in g:
+                        fell_back = True
+                        break
+                    s = m.start()
+                    breaks += raw.count(b"\n", counted_to, s)
+                    counted_to = s
+                    ln = breaks + 1
+                    if ln == last_line:
+                        continue
+                    ls = raw.rfind(b"\n", 0, s) + 1
+                    if ls >= n:
+                        continue
+                    le = raw.find(b"\n", s)
+                    if le < 0:
+                        le = n
+                    lb = raw[ls:le]
+                    if lb.endswith(b"\r"):
+                        lb = lb[:-1]
+                    hits.append((path, ln, lb.decode("ascii")))
+                    last_line = ln
+                    if len(hits) >= max_hits:
+                        break
+                if not fell_back:
+                    return hits, []
+    try:
+        text, enc = decode_once(raw)
+    except UnicodeDecodeError:
+        return [], [path]
     if enc == "utf-8":
         if b"\x00" in raw[:8192]:
             return [], [path]
-        try:
-            text, _ = decode_raw(raw, enc)
-        except UnicodeDecodeError:
-            return [], [path]
-    elif enc == "latin-1":
-        text, _ = decode_raw(raw, enc)
-    else:
-        try:
-            text, _ = decode_raw(raw, enc)
-        except UnicodeDecodeError:
-            return [], [path]
+    elif enc != "latin-1":
         if "\x00" in text:
             return [], [path]
     hits = []
@@ -997,10 +1223,41 @@ def _translate_re_backrefs(pattern):
     return "".join(out)
 
 
-def _glob_match_segs(psegs, tsegs):
+def _compile_glob_segs(slow):
     import fnmatch
+    import re
 
+    out = []
+    for s in slow:
+        if s == "**":
+            out.append(None)
+        elif s == "*":
+            out.append((0, ""))
+        elif "*" not in s and "?" not in s and "[" not in s:
+            out.append((1, s))
+        elif s.startswith("*.") and "*" not in s[1:] and "?" not in s and "[" not in s:
+            out.append((2, s[1:]))
+        elif s.endswith("*") and "*" not in s[:-1] and "?" not in s and "[" not in s:
+            out.append((3, s[:-1]))
+        else:
+            out.append((4, re.compile(fnmatch.translate(s))))
+    return out
+
+
+def _glob_match_segs(psegs, tsegs):
     memo = {}
+
+    def seg_ok(m, text):
+        k = m[0]
+        if k == 0:
+            return True
+        if k == 1:
+            return text == m[1]
+        if k == 2:
+            return text.endswith(m[1])
+        if k == 3:
+            return text.startswith(m[1])
+        return m[1].match(text) is not None
 
     def rec(i, j):
         key = (i, j)
@@ -1008,7 +1265,7 @@ def _glob_match_segs(psegs, tsegs):
             return memo[key]
         if i >= len(psegs):
             res = j >= len(tsegs)
-        elif psegs[i] == "**":
+        elif psegs[i] is None:
             res = False
             for k in range(j, len(tsegs) + 1):
                 if rec(i + 1, k):
@@ -1016,7 +1273,7 @@ def _glob_match_segs(psegs, tsegs):
                     break
         elif j >= len(tsegs):
             res = False
-        elif not fnmatch.fnmatchcase(tsegs[j], psegs[i]):
+        elif not seg_ok(psegs[i], tsegs[j]):
             res = False
         else:
             res = rec(i + 1, j + 1)
@@ -1029,9 +1286,9 @@ def _glob_match_segs(psegs, tsegs):
 def _walk_files_rel(base):
     if os.path.basename(os.path.normpath(base)).lower() == ".git":
         return
-    stack = [base]
+    stack = [(base, "")]
     while stack:
-        d = stack.pop()
+        d, prefix = stack.pop()
         try:
             entries = list(os.scandir(d))
         except OSError:
@@ -1040,14 +1297,13 @@ def _walk_files_rel(base):
             try:
                 if e.is_dir(follow_symlinks=False):
                     if e.name.lower() != ".git":
-                        stack.append(e.path)
+                        stack.append((e.path, prefix + e.name + "/"))
                     continue
                 if not e.is_file():
                     continue
             except OSError:
                 continue
-            rel = os.path.relpath(e.path, base).replace(os.sep, "/")
-            yield e.path, rel
+            yield e.path, prefix + e.name
 
 
 def core_glob(patterns, root="."):
@@ -1088,7 +1344,7 @@ def core_glob(patterns, root="."):
                     base += "/"
             if base == "":
                 base = "/"
-            slow = [s.lower() for s in suffix]
+            slow = _compile_glob_segs([s.lower() for s in suffix])
             for full, rel in _walk_files_rel(base):
                 tsegs = [s.lower() for s in rel.split("/")]
                 if _glob_match_segs(slow, tsegs):
@@ -1112,7 +1368,7 @@ def core_glob(patterns, root="."):
                 prefix_out = "../" * ups
             else:
                 prefix_out = ""
-            slow = [s.lower() for s in segs]
+            slow = _compile_glob_segs([s.lower() for s in segs])
             for full, rel in _walk_files_rel(base):
                 tsegs = [s.lower() for s in rel.split("/")]
                 if _glob_match_segs(slow, tsegs):
@@ -1122,9 +1378,11 @@ def core_glob(patterns, root="."):
 
 def _expand_grep_paths(paths, glob_pat=None):
     import fnmatch
+    import re
 
     out = []
     g_lower = str(glob_pat).lower() if glob_pat else None
+    g_re = re.compile(fnmatch.translate(g_lower)) if g_lower is not None else None
     for p in paths:
         sp = str(p)
         if os.path.isdir(sp):
@@ -1135,9 +1393,9 @@ def _expand_grep_paths(paths, glob_pat=None):
                 collected.append((rel, full, os.path.basename(full)))
             collected.sort(key=lambda t: t[0])
             for rel, full, fn in collected:
-                if g_lower is not None and not (
-                    fnmatch.fnmatchcase(fn.lower(), g_lower)
-                    or fnmatch.fnmatchcase(rel.lower(), g_lower)
+                if g_re is not None and not (
+                    g_re.match(fn.lower()) is not None
+                    or g_re.match(rel.lower()) is not None
                 ):
                     continue
                 out.append(full)

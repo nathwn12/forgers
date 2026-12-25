@@ -98,7 +98,10 @@ fn utf16_units(raw: Vec<u8>, le: bool) -> Vec<u16> {
 }
 
 fn decode_raw(raw: Vec<u8>, path: str) -> Decoded fails { Oops } {
-    let enc: EncKind = sniff_enc(raw)
+    decode_raw_enc(raw, path, sniff_enc(raw))?
+}
+
+fn decode_raw_enc(raw: Vec<u8>, path: str, enc: EncKind) -> Decoded fails { Oops } {
     match enc {
         EncKind.Utf16Le | EncKind.Utf16Be => {
             let le: bool = enc is EncKind.Utf16Le
@@ -133,7 +136,7 @@ fn decode_clean(raw: Vec<u8>, path: str) -> Decoded fails { Oops } {
     if (enc is EncKind.Utf8) && has_nul_first(raw, 8192u64) {
         fail Oops { msg: "${path}: binary file (refusing to decode as text)" }
     }
-    let dec: Decoded = decode_raw(raw, path)?
+    let dec: Decoded = decode_raw_enc(raw, path, enc)?
     if (enc is EncKind.Utf16Le || enc is EncKind.Utf16Be) && contains_nul_byte(dec.text) {
         fail Oops { msg: "${path}: binary file (refusing to decode as text)" }
     }
@@ -2686,9 +2689,10 @@ fn stream_fwd_inner(fd: std.os.Fd, size: u64, start0: u64, w0: u64, w1: u64, bou
             let alen: u64 = av.len()
             if base < alen {
                 let npos: u64 = std.bytes.find_byte(av, base, alen, 10u8)
-                let rpos: u64 = std.bytes.find_byte(av, base, alen, 13u8)
                 let has_n: bool = npos < alen
-                let has_r: bool = rpos < alen
+                let rlimit: u64 = if has_n { npos } else { alen }
+                let rpos: u64 = std.bytes.find_byte(av, base, rlimit, 13u8)
+                let has_r: bool = rpos < rlimit
                 if has_n || has_r {
                     let brk: u64 = if has_n && has_r {
                         if npos < rpos { npos } else { rpos }
@@ -3122,13 +3126,14 @@ fn grep_lit_scan(raw: Vec<u8>, start0: u64, p: str, ned: Vec<u8>, fold: bool, bo
     let lineno: u64 = 1u64
     loop {
         if ls >= n { break }
-        let j: u64 = ls
-        while j < n && b[j] != 10u8 && b[j] != 13u8 {
-            j += 1u64
-        }
+        let jn: u64 = std.bytes.find_byte(b, ls, n, 10u8)
+        let jlim: u64 = if jn < n { jn } else { n }
+        let jr: u64 = std.bytes.find_byte(b, ls, jlim, 13u8)
+        let j: u64 = if jr < jlim { jr } else { jn }
         if lit_line_match(b, ls, j, ned, fold, bol, eol) {
             if has_cap && count >= cap {
                 truncated = true
+                return (frag, count, truncated)
             } else {
                 if count > 0u64 { frag.push("\n") }
                 let line_str: str = line_bytes_str(b, ls, j)
@@ -3145,6 +3150,76 @@ fn grep_lit_scan(raw: Vec<u8>, start0: u64, p: str, ned: Vec<u8>, fold: bool, bo
         j += 1u64
         ls = j
         lineno += 1u64
+    }
+    (frag, count, truncated)
+}
+
+fn grep_raw_valid_utf8(raw: Vec<u8>) -> bool {
+    let b: [u8] = raw
+    let s: u64 = if has_utf8_bom(raw) { 3u64 } else { 0u64 }
+    match (try std.text.from_utf8_slice(b[s..b.len()])) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn pre_has_break(pre: Vec<u8>) -> bool {
+    let b: [u8] = pre
+    std.bytes.find_byte(b, 0u64, b.len(), 10u8) < b.len() || std.bytes.find_byte(b, 0u64, b.len(), 13u8) < b.len()
+}
+
+// Whole-content literal-prefix scan for regex grep (Utf8 tier): find prefix
+// hits in raw bytes, materialize only candidate lines, verify with re_search.
+fn grep_pre_scan(raw: Vec<u8>, start0: u64, p: str, rx: Regex, pre: Vec<u8>, has_cap: bool, cap: u64, count0: u64, full: bool) -> (str, u64, bool) {
+    let b: [u8] = raw
+    let n: u64 = b.len()
+    let frag: str = ""
+    let count: u64 = count0
+    let truncated: bool = false
+    let ls: u64 = start0
+    let lineno: u64 = 1u64
+    let scan: u64 = start0
+    loop {
+        if scan >= n { break }
+        let hit: u64 = std.bytes.find(b, scan, n, pre)
+        if hit >= n { break }
+        let j: u64 = hit
+        loop {
+            if ls > hit { break }
+            let jn: u64 = std.bytes.find_byte(b, ls, n, 10u8)
+            let jlim: u64 = if jn < n { jn } else { n }
+            let jr: u64 = std.bytes.find_byte(b, ls, jlim, 13u8)
+            j = if jr < jlim { jr } else { jn }
+            if j > hit || j >= n { break }
+            if b[j] == 13u8 && j + 1u64 < n && b[j + 1u64] == 10u8 {
+                ls = j + 2u64
+            } else {
+                ls = j + 1u64
+            }
+            lineno += 1u64
+            if ls > hit { break }
+        }
+        if ls <= hit && j >= hit {
+            let line_str: str = line_bytes_str(b, ls, j)
+            if re_search(rx, line_str.clone(), Vec.new(), false) {
+                if has_cap && count >= cap {
+                    truncated = true
+                    return (frag, count, truncated)
+                }
+                if count > 0u64 { frag.push("\n") }
+                let content: str = if full { line_str.clone() } else { elide_line(line_str) }
+                frag.push("${p}:${lineno}:")
+                frag.push(content)
+                count += 1u64
+            }
+        }
+        if j >= n {
+            scan = n
+        } else if b[j] == 13u8 && j + 1u64 < n && b[j + 1u64] == 10u8 {
+            scan = j + 2u64
+        } else {
+            scan = j + 1u64
+        }
     }
     (frag, count, truncated)
 }
@@ -3668,8 +3743,15 @@ fn core_grep(pattern: str, files: Vec<str>, ignore_case: bool, maxv: i64, full: 
                             count = ncount
                             if ntrunc { truncated = true }
                             .None
+                        } else if pre_bytes.len() > 0u64 && !pre_fold && !pre_has_break(pre_bytes) && (!has_utf8_bom(raw) || grep_raw_valid_utf8(raw)) {
+                            let start0: u64 = if has_utf8_bom(raw) { 3u64 } else { 0u64 }
+                            let (frag, ncount, ntrunc): (str, u64, bool) = grep_pre_scan(raw, start0, p, rx, pre_bytes.clone(), has_cap, cap, count, full)
+                            out.push(frag)
+                            count = ncount
+                            if ntrunc { truncated = true }
+                            .None
                         } else {
-                            match (try decode_raw(raw, p)) {
+                            match (try decode_raw_enc(raw, p, enc)) {
                                 .Ok(d) => .Some(d.text),
                                 .Err(e) => fail Oops { msg: e.msg },
                             }
@@ -3684,6 +3766,7 @@ fn core_grep(pattern: str, files: Vec<str>, ignore_case: bool, maxv: i64, full: 
                             if re_search(rx, line, pre_bytes, pre_fold) {
                                 if has_cap && count >= cap {
                                     truncated = true
+                                    break
                                 } else {
                                     if count > 0u64 { out.push("\n") }
                                     let content: str = if full { line.clone() } else { elide_line(line) }
@@ -4897,6 +4980,12 @@ fn caps_reset_inner(mut c: Vec<i64>, start: u64) {
 }
 
 fn find_cap(rx: Regex, text: Vec<u32>, from_pos: u64) -> Option<(u64, u64, Vec<i64>)> {
+    let (need, nfold): (Vec<u32>, bool) = required_prefix(rx)
+    let anchored: bool = anchored_start(rx)
+    find_cap_pre(rx, text, from_pos, need, nfold, anchored)
+}
+
+fn find_cap_pre(rx: Regex, text: Vec<u32>, from_pos: u64, need: Vec<u32>, nfold: bool, anchored: bool) -> Option<(u64, u64, Vec<i64>)> {
     let memo: std.sync.Mutex<Memo> = std.sync.Mutex.new(Memo { visiting: Vec.new(), failed: Vec.new() })
     let nslots: u64 = (rx.ngroups + 1u64) * 2u64
     let caps0: Vec<i64> = Vec.new()
@@ -4904,8 +4993,6 @@ fn find_cap(rx: Regex, text: Vec<u32>, from_pos: u64) -> Option<(u64, u64, Vec<i
         caps0.push(-1i64)
     }
     let caps: std.sync.Mutex<Vec<i64>> = std.sync.Mutex.new(caps0)
-    let (need, nfold): (Vec<u32>, bool) = required_prefix(rx)
-    let anchored: bool = anchored_start(rx)
     if anchored && from_pos > 0u64 {
         let _c0 = std.sync.Mutex.into_inner(move caps)
         let _m0 = std.sync.Mutex.into_inner(move memo)
@@ -5088,12 +5175,27 @@ fn apply_regex_text(text: str, pattern: str, repl: str, spec: (u8, i64)) -> (str
             litcps.push(Vec.new())
         }
     }
+    let (need0, nfold0): (Vec<u32>, bool) = required_prefix(rx)
+    let anchored0: bool = anchored_start(rx)
+    let name_groups: Vec<u64> = Vec.new()
+    for ti1 in 0..plan.kinds.len() {
+        if plan.kinds[ti1] == 2u8 {
+            let nm1: str = plan.names[ti1].clone()
+            let g1: u64 = 0u64
+            for ni1 in 1..rx.names.len() {
+                if rx.names[ni1] == nm1 { g1 = ni1 }
+            }
+            name_groups.push(g1)
+        } else {
+            name_groups.push(0u64)
+        }
+    }
     let tcps: Vec<u32> = chars_of(text)
     let out: Vec<u32> = Vec.new()
     let pos: u64 = 0u64
     let found: u64 = 0u64
     loop {
-        let m: Option<(u64, u64, Vec<i64>)> = find_cap(rx, tcps, pos)
+        let m: Option<(u64, u64, Vec<i64>)> = find_cap_pre(rx, tcps, pos, need0.clone(), nfold0, anchored0)
         match m {
             .Some(hit) => {
                 let (ms, me, caps): (u64, u64, Vec<i64>) = hit
@@ -5106,16 +5208,10 @@ fn apply_regex_text(text: str, pattern: str, repl: str, spec: (u8, i64)) -> (str
                     if kind == 1u8 {
                         push_group_cps(mut out, tcps, caps, plan.groups[ti])
                     } else if kind == 2u8 {
-                        let nm: str = plan.names[ti].clone()
-                        let g: u64 = 0u64
-                        for ni in 1..rx.names.len() {
-                            if rx.names[ni] == nm { g = ni }
-                        }
-                        push_group_cps(mut out, tcps, caps, g)
+                        push_group_cps(mut out, tcps, caps, name_groups[ti])
                     } else {
-                        let lcs: Vec<u32> = litcps[ti].clone()
-                        for lc in lcs {
-                            out.push(lc)
+                        for ci in 0..litcps[ti].len() {
+                            out.push(litcps[ti][ci])
                         }
                     }
                 }

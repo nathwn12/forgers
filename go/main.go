@@ -1128,6 +1128,15 @@ func decodeLatin1(raw []byte) string {
 	return string(runes)
 }
 
+func canEncodeLatin1(text string) bool {
+	for _, r := range text {
+		if r > 0xFF {
+			return false
+		}
+	}
+	return true
+}
+
 func encodeLatin1Strict(text string) ([]byte, bool) {
 	out := make([]byte, 0, len(text))
 	for _, r := range text {
@@ -1354,7 +1363,9 @@ func writeAtomicEnc(path, text string, backup, sync bool, enc fileEnc, origRawOp
 		return osify(path, lerr)
 	}
 	targetAbs := writePath
-	if !filepath.IsAbs(targetAbs) {
+	if writePath == path {
+		targetAbs = abs
+	} else if !filepath.IsAbs(targetAbs) {
 		targetAbs, _ = filepath.Abs(targetAbs)
 	}
 	dir := filepath.Dir(targetAbs)
@@ -3506,6 +3517,14 @@ func streamCoreRead(path string, headV, tailV, linesV interface{}, full bool) (s
 	if _, serr := f.Seek(strip, io.SeekStart); serr != nil {
 		return "", false
 	}
+	if start1 > 1000 {
+		if out, ok := streamReadWindowChunked(f, strip, start1, end1, full); ok {
+			return out, true
+		}
+		if _, serr := f.Seek(strip, io.SeekStart); serr != nil {
+			return "", false
+		}
+	}
 	sc := &streamLineScanner{r: bufio.NewReaderSize(f, 32768)}
 	var out []string
 	for idx := int64(1); idx <= end1; idx++ {
@@ -3529,6 +3548,108 @@ func streamCoreRead(path string, headV, tailV, linesV interface{}, full bool) (s
 		}
 	}
 	return strings.Join(out, "\n") + "\n", true
+}
+
+func streamReadWindowChunked(f *os.File, strip, start1, end1 int64, full bool) (string, bool) {
+	if _, err := f.Seek(strip, io.SeekStart); err != nil {
+		return "", false
+	}
+	var buf []byte
+	chunk := make([]byte, 1<<20)
+	var breaks int64
+	var prevLast byte
+	hasPrev := false
+	for {
+		n, rerr := f.Read(chunk)
+		if n > 0 {
+			seg := chunk[:n]
+			inChunk := int64(countBreaksNL(seg))
+			if hasPrev && prevLast == '\r' && seg[0] == '\n' {
+				inChunk--
+			}
+			breaks += inChunk
+			buf = append(buf, seg...)
+			prevLast = seg[n-1]
+			hasPrev = true
+			if breaks >= end1 {
+				break
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	sb := offsetAfterBreaksNL(buf, int(start1-1))
+	eb := offsetAfterBreaksNLFrom(buf, sb, int(end1-(start1-1)))
+	segment := buf[:eb]
+	if !utf8.Valid(segment) {
+		return "", false
+	}
+	if hasExoticBreaks(segment) {
+		return "", false
+	}
+	ls := splitlinesPy(string(segment[sb:]))
+	if len(ls) == 0 {
+		return "", true
+	}
+	if !full {
+		for i := range ls {
+			ls[i] = elideLine(ls[i])
+		}
+	}
+	return strings.Join(ls, "\n") + "\n", true
+}
+
+func serveReadWindowFast(raw []byte, headV, tailV, linesV interface{}, full bool) (string, int, bool) {
+	if sniffEnc(raw) != encUTF8 {
+		return "", 0, false
+	}
+	lim := 8192
+	if len(raw) < lim {
+		lim = len(raw)
+	}
+	if hasNUL(raw[:lim]) {
+		return "", 0, false
+	}
+	body := bytes.TrimPrefix(raw, bomBytes)
+	if bytes.HasPrefix(raw, bomBytes) && !utf8.Valid(body) {
+		return "", 0, false
+	}
+	if hasExoticBreaks(body) {
+		return "", 0, false
+	}
+	total := totalLinesNL(body)
+	var start1, end1 int64
+	if pyTruthy(linesV) {
+		s, e, ok := streamLinesWindow(linesV)
+		if !ok {
+			return "", 0, false
+		}
+		start1, end1 = s, e
+	} else if headV != nil {
+		h, herr := pyIntValue(headV)
+		if herr != nil || h < 0 {
+			return "", 0, false
+		}
+		start1, end1 = 1, h
+	} else {
+		return "", 0, false
+	}
+	sb := offsetAfterBreaksNL(body, int(start1-1))
+	eb := sb
+	if end1 >= start1 {
+		eb = offsetAfterBreaksNLFrom(body, sb, int(end1-(start1-1)))
+	}
+	ls := splitlinesPy(string(body[sb:eb]))
+	if len(ls) == 0 {
+		return "", total, true
+	}
+	if !full {
+		for i := range ls {
+			ls[i] = elideLine(ls[i])
+		}
+	}
+	return strings.Join(ls, "\n") + "\n", total, true
 }
 
 func sliceReadText(text string, headV, tailV, linesV interface{}, full bool) (string, *xerr) {
@@ -3924,6 +4045,194 @@ func expandGrepPaths(paths []string, globPat string) []string {
 	return out
 }
 
+func hasExoticBreaks(b []byte) bool {
+	if bytes.IndexAny(b, "\v\f\x1c\x1d\x1e") >= 0 {
+		return true
+	}
+	if bytes.Contains(b, []byte{0xC2, 0x85}) {
+		return true
+	}
+	if bytes.Contains(b, []byte{0xE2, 0x80, 0xA8}) || bytes.Contains(b, []byte{0xE2, 0x80, 0xA9}) {
+		return true
+	}
+	return false
+}
+
+func countBreaksNL(b []byte) int {
+	return bytes.Count(b, []byte{'\n'}) + bytes.Count(b, []byte{'\r'}) - bytes.Count(b, []byte{'\r', '\n'})
+}
+
+func lineSpanNL(b []byte, start int) (int, int) {
+	n1 := bytes.IndexByte(b[start:], '\n')
+	limit := len(b)
+	if n1 >= 0 {
+		limit = start + n1
+	}
+	r1 := bytes.IndexByte(b[start:limit], '\r')
+	term := -1
+	termByte := byte(0)
+	switch {
+	case n1 >= 0 && r1 >= 0:
+		if r1 < n1 {
+			term, termByte = r1, '\r'
+		} else {
+			term, termByte = n1, '\n'
+		}
+	case n1 >= 0:
+		term, termByte = n1, '\n'
+	case r1 >= 0:
+		term, termByte = r1, '\r'
+	}
+	if term < 0 {
+		return len(b), len(b)
+	}
+	ce := start + term
+	ns := ce + 1
+	if termByte == '\r' && ns < len(b) && b[ns] == '\n' {
+		ns++
+	}
+	return ce, ns
+}
+
+func offsetAfterBreaksNL(b []byte, count int) int {
+	return offsetAfterBreaksNLFrom(b, 0, count)
+}
+
+func offsetAfterBreaksNLFrom(b []byte, from int, count int) int {
+	pos := from
+	remaining := count
+	var prevLast byte
+	hasPrev := false
+	for remaining > 0 && pos < len(b) {
+		blockEnd := pos + 1<<20
+		if blockEnd > len(b) {
+			blockEnd = len(b)
+		}
+		bc := countBreaksNL(b[pos:blockEnd])
+		if hasPrev && prevLast == '\r' && b[pos] == '\n' {
+			bc--
+		}
+		if bc < remaining {
+			remaining -= bc
+			prevLast = b[blockEnd-1]
+			hasPrev = true
+			pos = blockEnd
+			continue
+		}
+		for remaining > 0 && pos < len(b) {
+			_, ns := lineSpanNL(b, pos)
+			if ns <= pos {
+				return pos
+			}
+			pos = ns
+			remaining--
+		}
+		return pos
+	}
+	return pos
+}
+
+func totalLinesNL(b []byte) int {
+	if len(b) == 0 {
+		return 0
+	}
+	n := countBreaksNL(b)
+	last := b[len(b)-1]
+	if last != '\n' && last != '\r' {
+		n++
+	}
+	return n
+}
+
+type nlCursor struct {
+	body      []byte
+	countedTo int
+	breaks    int
+	lineStart int
+}
+
+func (c *nlCursor) advance(hit int) (int, int, int, int) {
+	c.breaks += countBreaksNL(c.body[c.countedTo:hit])
+	c.countedTo = hit
+	lineNo := c.breaks + 1
+	ls := c.lineStart
+	end := hit
+	for {
+		lo := end - 65536
+		if lo < ls {
+			lo = ls
+		}
+		seg := c.body[lo:end]
+		cand := -1
+		if i := bytes.LastIndexByte(seg, '\n'); i >= 0 {
+			cand = lo + i + 1
+		}
+		if i := bytes.LastIndexByte(seg, '\r'); i >= 0 && lo+i+1 > cand {
+			cand = lo + i + 1
+		}
+		if cand >= 0 {
+			ls = cand
+			break
+		}
+		if lo <= ls {
+			break
+		}
+		end = lo
+	}
+	c.lineStart = ls
+	ce, ns := lineSpanNL(c.body, ls)
+	return lineNo, ls, ce, ns
+}
+
+func fastGrepLiteral(body []byte, pattern, path string, maxMatches int64, full bool, outLines *[]string, capped *bool) {
+	needle := []byte(pattern)
+	cur := &nlCursor{body: body}
+	pos := 0
+	for pos < len(body) {
+		idx := bytes.Index(body[pos:], needle)
+		if idx < 0 {
+			break
+		}
+		hit := pos + idx
+		lineNo, ls, ce, ns := cur.advance(hit)
+		if maxMatches > 0 && int64(len(*outLines)) >= maxMatches {
+			*capped = true
+			return
+		}
+		content := string(body[ls:ce])
+		if !full {
+			content = elideLine(content)
+		}
+		*outLines = append(*outLines, fmt.Sprintf("%s:%d:%s", path, lineNo, content))
+		pos = ns
+	}
+}
+
+func fastGrepRegexPrefix(body, prefix []byte, rx *regexp.Regexp, path string, maxMatches int64, full bool, outLines *[]string, capped *bool) {
+	cur := &nlCursor{body: body}
+	pos := 0
+	for pos < len(body) {
+		idx := bytes.Index(body[pos:], prefix)
+		if idx < 0 {
+			break
+		}
+		hit := pos + idx
+		lineNo, ls, ce, ns := cur.advance(hit)
+		if rx.Match(body[ls:ce]) {
+			if maxMatches > 0 && int64(len(*outLines)) >= maxMatches {
+				*capped = true
+				return
+			}
+			content := string(body[ls:ce])
+			if !full {
+				content = elideLine(content)
+			}
+			*outLines = append(*outLines, fmt.Sprintf("%s:%d:%s", path, lineNo, content))
+		}
+		pos = ns
+	}
+}
+
 func coreGrep(pattern string, files []string, ignoreCase bool, maxMatches int64, full bool, globPat string) (string, int, []string, bool, *xerr) {
 	pat := pattern
 	if ignoreCase {
@@ -3948,6 +4257,29 @@ func coreGrep(pattern string, files []string, ignoreCase bool, maxMatches int64,
 			continue
 		}
 		enc := sniffEnc(raw)
+		if !capped && enc == encUTF8 {
+			body := bytes.TrimPrefix(raw, bomBytes)
+			lim := 8192
+			if len(raw) < lim {
+				lim = len(raw)
+			}
+			validOK := !bytes.HasPrefix(raw, bomBytes)
+			if !validOK {
+				validOK = utf8.Valid(body)
+			}
+			if validOK && !hasNUL(raw[:lim]) && !hasExoticBreaks(body) {
+				if literal && !strings.ContainsAny(pattern, "\n\r") {
+					fastGrepLiteral(body, pattern, path, maxMatches, full, &outLines, &capped)
+					continue
+				}
+				if !literal && !ignoreCase {
+					if prefix, _ := rx.LiteralPrefix(); len(prefix) > 0 && !strings.ContainsAny(prefix, "\n\r") {
+						fastGrepRegexPrefix(body, []byte(prefix), rx, path, maxMatches, full, &outLines, &capped)
+						continue
+					}
+				}
+			}
+		}
 		text, ok := tryDecodeRaw(raw, enc)
 		if !ok {
 			skipped = append(skipped, path)
@@ -4644,7 +4976,6 @@ func coreFileOp(op *JObj) (string, *xerr) {
 
 type readStubEntry struct {
 	sha     string
-	out     string
 	lines   int
 	mtimeNs int64
 	size    int64
@@ -4828,11 +5159,16 @@ func executeOpCached(opV interface{}, stub *readStubCache) (string, *xerr) {
 		if rerr != nil {
 			return "", osify(file, rerr)
 		}
-		sha := sha256Hex(raw)
+		sha := ""
 		if !full {
+			sha = sha256Hex(raw)
 			if e, ok := stub.get(key); ok && e.sha == sha {
 				return fmt.Sprintf("UNCHANGED sha256:%s bytes:%d lines:%d", sha[:12], len(raw), e.lines), nil
 			}
+		}
+		if out, total, ok := serveReadWindowFast(raw, headV, tailV, linesV, full); ok {
+			stub.put(key, readStubEntry{sha: sha, lines: total, mtimeNs: mtimeNs, size: sizeStat})
+			return out, nil
 		}
 		text, _, derr := decodeStrict(file, raw)
 		if derr != nil {
@@ -4842,7 +5178,7 @@ func executeOpCached(opV interface{}, stub *readStubCache) (string, *xerr) {
 		if serr != nil {
 			return "", serr
 		}
-		stub.put(key, readStubEntry{sha: sha, out: out, lines: len(splitlinesPy(text)), mtimeNs: mtimeNs, size: sizeStat})
+		stub.put(key, readStubEntry{sha: sha, lines: len(splitlinesPy(text)), mtimeNs: mtimeNs, size: sizeStat})
 		return out, nil
 	case "grep":
 		patV, hasPat := obj.Get("pattern")
@@ -5704,7 +6040,7 @@ func runBatch(payload interface{}, cliDryRun, cliNoBackup, cliNoFsync, cliDiff, 
 		if strings.HasPrefix(body, "\ufeff") {
 			body = body[len("\ufeff"):]
 		}
-		if _, ok := tryEncodeText(body, f.enc); !ok {
+		if f.enc == encLatin1 && !canEncodeLatin1(body) {
 			return batchFail(f.lastOp, f.lastKind, fmt.Sprintf("%s: cannot encode as latin-1 text", f.display))
 		}
 	}
